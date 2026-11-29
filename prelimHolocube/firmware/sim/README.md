@@ -75,10 +75,20 @@ selected) is a CS. Bytes seen before the decision are buffered and replayed. Thi
 
 ## The page
 
-* **Firmware editor** (left): C++ highlighting, line numbers, drag-and-drop or *Open .ino*, *Reset to original*,
+* **Firmware editor** (left): C++ highlighting, line numbers, drag-and-drop or *Open .ino*, *Revert to file*,
   *Download .ino*. The page tracks a hash of the compiled text: when the box matches the running build you see a quiet
   **Up to date**; the moment it changes a **Compile and run** button appears (also Ctrl/Cmd+Enter).
   Builds are cached by source hash (client and server), so reverting an edit re-runs instantly.
+* **File sync** (*Manual / Auto* switch above the editor, remembered per browser):
+  * **Auto** (default): the sketch file on disk is the source of truth. Save it in the Arduino IDE, VS Code or anything
+    else (or `git checkout` another version) and the page loads it, compiles and runs it. A change to a header or
+    `.c`/`.cpp` next to the sketch triggers a rebuild. If you have also typed in the page, nothing is thrown away: a bar
+    asks *Load file version* or *Keep mine*.
+  * **Manual**: the page does not load anything by itself (a bar says when the file changed). *Download .ino* becomes
+    **Save**, which writes the editor back to the `.ino` (Ctrl+S too), keeping the file's line endings. If the file was
+    changed on disk since the page loaded it, Save stops and asks *Overwrite file* or *Load file version*.
+  * A ● next to the sketch name means the editor differs from the file. A file opened with *Open .ino* is never synced:
+    the button stays *Download .ino*.
 * **Build errors** are parsed into `file:line:col: message` (clang, `#line` directives keep your `.ino` line numbers),
   click one to jump there, offending tokens get a wavy underline, compiler **warnings are listed separately**. If a
   build fails the last good build keeps running. *raw compiler log* links to the full log.
@@ -338,6 +348,8 @@ tabs compiling the same thing never read a half-written object, archive or `.was
   `noInterrupts`, `detachInterrupt`), the ADC model (resolution, attenuation, saturation, non-ADC pin), `pulseIn`, and
   the Serial `Stream` API (parseInt/parseFloat/readStringUntil/find/readBytesUntil/timeouts), plus the input spec parser
   and the page-to-worker command ring.
+* `sync.test.js`: file sync: an edit on disk reaches the page as an event (headers next to the sketch too, unrelated
+  files ignored), Save keeps CRLF line endings, and a Save over a newer file on disk is refused unless forced.
 * `server.test.js`: the `/api/compile` contract (error -> fix -> new behaviour -> revert from cache), isolation headers.
 
 The in-page behaviours (compile button hidden/shown, failed build leaves the old build running, error panel, hang
