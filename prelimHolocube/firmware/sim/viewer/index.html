@@ -16,6 +16,7 @@
 <header class="top">
   <div class="brand">Holocube <span>simulator</span></div>
   <div class="sketchname" id="sketchName">sketch.ino</div>
+  <span class="dirty" id="dirtyMark" hidden>●</span>
   <div class="chip" id="statusChip" data-state="idle">Starting…</div>
   <div class="buildinfo" id="buildInfo"></div>
   <div class="spacer"></div>
@@ -30,12 +31,17 @@
     <div class="pane-head">
       <h2>Firmware</h2>
       <div class="btnrow">
+        <div class="seg" role="group" aria-label="Sync with the sketch file">
+          <button id="syncManual" type="button" title="Manual: edit here, Save (Ctrl+S) writes the editor to the .ino file">Manual</button>
+          <button id="syncAuto" type="button" title="Auto: when the .ino changes on disk (e.g. saved from the Arduino IDE) it loads here and runs">Auto</button>
+        </div>
         <button id="openBtn" class="ghost">Open .ino</button>
-        <button id="resetBtn" class="ghost">Reset to original</button>
+        <button id="resetBtn" class="ghost" title="Load the sketch file from disk into the editor">Revert to file</button>
         <button id="downloadBtn" class="ghost">Download .ino</button>
         <input type="file" id="fileInput" accept=".ino,.cpp,.c,.h,.txt" hidden>
       </div>
     </div>
+    <div id="syncBar" class="syncbar" role="status" hidden><span id="syncMsg"></span><span class="sp"></span><button id="syncA" class="mini" type="button"></button><button id="syncB" class="mini ghost" type="button"></button></div>
     <div id="editor" class="editor"></div>
     <div class="errors" id="errorsPane">
       <div class="pane-head sm">

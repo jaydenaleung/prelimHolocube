@@ -92,6 +92,10 @@ button.mini { padding: 0 7px; font-size: 11px; border-radius: 4px; text-transfor
 .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
 .seg button { border: 0; border-radius: 0; background: transparent; }
 .seg button.on { background: #1f2a3d; color: var(--accent); }
+.dirty { color: var(--warn); font-size: 12px; margin-left: -4px; }
+.syncbar { display: flex; align-items: center; gap: 8px; padding: 6px 12px; background: #14233a; border-bottom: 1px solid #2c4a73; font-size: 12px; flex: none; }
+.syncbar .sp { flex: 1; }
+.btnrow .seg button { padding: 5px 10px; }
 .check { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); cursor: pointer; }
 .range { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); }
 .range.wide { display: flex; margin-top: 8px; } .range.wide input { flex: 1; } .range.wide b { min-width: 44px; text-align: right; color: var(--text); font-family: var(--mono); }

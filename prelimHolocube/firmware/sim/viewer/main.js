@@ -25,6 +25,7 @@ editor.onFile = (name, text) => { S.name = name; $('sketchName').textContent = n
 S.editor = editor;
 
 function updateControls() {
+  updateFileUi();
   const c = compileControls({ text: editor.value, runningHash: S.runningHash, building: S.building });
   $('compileBtn').hidden = !c.showButton;
   $('upToDate').hidden = !c.showUpToDate;
@@ -79,14 +80,14 @@ function renderMessages() {
 }
 
 // ------------------------------------------------------------------ compile
-async function compileAndRun() {
+async function compileAndRun(force = false) {
   if (S.building) return;
   const text = editor.value;
   const c = compileControls({ text, runningHash: S.runningHash, building: false });
-  if (!c.dirty) return;
+  if (!c.dirty && !force) return;
   S.building = true; updateControls(); setStatus('compiling', 'Compiling…');
   const hash = cyrb53(text);
-  let res = S.buildCache.get(text);
+  let res = force ? null : S.buildCache.get(text);   // forced: a header next to the sketch changed, same text
   if (!res) {
     try {
       const r = await fetch('/api/compile', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: text, name: S.name }) });
@@ -526,20 +527,132 @@ $('fileInput').addEventListener('change', async (e) => {
   editor.onFile(f.name, await f.text()); e.target.value = '';
 });
 $('resetBtn').addEventListener('click', async () => {
-  S.name = S.cfg.sketchName; $('sketchName').textContent = S.name;
-  editor.value = S.original; updateControls();
-  if (cyrb53(S.original) !== S.runningHash) compileAndRun();
+  try { S.diskText = await (await fetch('/api/original')).text(); } catch { /* keep the last known text */ }
+  loadDisk(true);
 });
-$('downloadBtn').addEventListener('click', () => {
+function download() {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([editor.value], { type: 'text/plain' }));
   a.download = S.name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+$('downloadBtn').addEventListener('click', () => (saveMode() ? saveToFile() : download()));
+
+// ------------------------------------------------------------------ file sync
+// Auto:   the sketch file is the source of truth. When it changes on disk (saved from the Arduino IDE, VS Code, git
+//         checkout, ...) the server sends the new text, the editor shows it and it compiles and runs.
+// Manual: nothing loads by itself (a bar offers it). The Download button becomes Save, which writes the editor to the
+//         .ino (keeping its line endings); Ctrl+S does the same.
+// S.baseText is the file text the editor content started from; edits here = editor differs from it.
+S.diskText = ''; S.baseText = ''; S.syncMode = 'auto';
+try { const m = localStorage.getItem('holocube.syncMode'); if (m === 'manual' || m === 'auto') S.syncMode = m; } catch { /* no storage */ }
+function ownFile() { return !!S.cfg && S.name === S.cfg.sketchName; }   // not a different file opened with "Open .ino"
+function edited() { return ownFile() && editor.value !== S.baseText; }
+function saveMode() { return S.syncMode === 'manual' && ownFile(); }
+
+function updateFileUi() {
+  const manual = S.syncMode === 'manual';
+  for (const [id, on] of [['syncManual', manual], ['syncAuto', !manual]]) { $(id).classList.toggle('on', on); $(id).setAttribute('aria-pressed', String(on)); }
+  const btn = $('downloadBtn'), save = saveMode(), dirty = edited();
+  btn.textContent = save ? 'Save' : 'Download .ino';
+  btn.title = save ? `Write the editor to ${S.cfg.sketchName} on disk (Ctrl+S)` : 'Download the editor contents as a file';
+  btn.classList.toggle('primary', save && dirty); btn.classList.toggle('ghost', !(save && dirty));
+  $('dirtyMark').hidden = !dirty;
+  $('dirtyMark').title = manual ? 'Unsaved: the editor differs from the file on disk' : 'Edited here: the editor differs from the file on disk';
+}
+
+function showBar(msg, a, b) {
+  $('syncMsg').textContent = msg;
+  for (const [id, x] of [['syncA', a], ['syncB', b]]) {
+    const el = $(id); el.hidden = !x;
+    if (x) { el.textContent = x[0]; el.onclick = () => { hideBar(); x[1](); }; }
+  }
+  $('syncBar').hidden = false;
+}
+function hideBar() { $('syncBar').hidden = true; }
+
+/** Put the file's text in the editor. run: compile and run it (auto mode, or an explicit revert). */
+function loadDisk(run = S.syncMode === 'auto') {
+  S.name = S.cfg.sketchName; $('sketchName').textContent = S.name;
+  editor.value = S.diskText; editor.setMarks([]);
+  S.baseText = S.diskText;
+  hideBar(); updateControls();
+  if (run) compileAndRun();
+}
+
+function onFileEvent(m) {
+  if (!S.cfg || m.source == null) return;
+  const changed = m.source !== S.diskText;
+  S.diskText = m.source;
+  if (!ownFile()) { updateFileUi(); return; }                   // another file is open: leave it alone
+  if (m.saved && m.source === editor.value) { S.baseText = m.source; updateFileUi(); return; }   // our own save
+  if (!changed && !m.sibling) return;
+  const name = S.cfg.sketchName;
+  if (m.source === editor.value) {                              // same text: only a header next to it changed
+    S.baseText = m.source; updateFileUi();
+    if (!m.sibling) return;
+    if (S.syncMode === 'auto') { addSerialSys(`— a file next to ${name} changed on disk: rebuilding —`); compileAndRun(true); }
+    else showBar(`A file next to ${name} changed on disk.`, ['Rebuild', () => compileAndRun(true)], ['Ignore', () => {}]);
+    return;
+  }
+  if (S.syncMode === 'auto' && !edited()) {                     // nothing to lose: follow the file
+    addSerialSys(`— ${name} changed on disk: loaded —`);
+    loadDisk(true);
+    return;
+  }
+  if (edited()) {
+    showBar(`${name} changed on disk, and the editor has changes that are not in the file.`,
+      ['Load file version', () => loadDisk()], ['Keep mine', () => updateFileUi()]);
+  } else {
+    showBar(`${name} changed on disk.`, ['Load it', () => loadDisk()], ['Ignore', () => updateFileUi()]);
+  }
+}
+
+async function saveToFile(force = false) {
+  const text = editor.value;
+  let r, j;
+  try {
+    r = await fetch('/api/sketch', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ source: text, base: S.baseText, force }) });
+    j = await r.json();
+  } catch (e) { showBar(`Could not save: ${e.message}`, ['Retry', () => saveToFile(force)], null); return; }
+  if (r.status === 409 && j.conflict) {
+    S.diskText = j.source;
+    showBar(`${S.cfg.sketchName} was changed on disk since it was loaded here. Saving would overwrite that change.`,
+      ['Overwrite file', () => saveToFile(true)], ['Load file version', () => loadDisk()]);
+    return;
+  }
+  if (!r.ok) { showBar(`Could not save: ${j.error || r.statusText}`, ['Retry', () => saveToFile(force)], null); return; }
+  S.diskText = S.baseText = j.source;
+  hideBar(); updateFileUi();
+  $('buildInfo').textContent = `saved ${S.cfg.sketchName} ${new Date().toLocaleTimeString()}`;
+}
+
+function setSyncMode(m) {
+  S.syncMode = m;
+  try { localStorage.setItem('holocube.syncMode', m); } catch { /* no storage */ }
+  updateFileUi();
+  // switching to Auto with a newer file on disk and no edits here: catch up right away
+  if (m === 'auto' && ownFile() && !edited() && S.diskText !== editor.value) loadDisk(true);
+}
+$('syncManual').addEventListener('click', () => setSyncMode('manual'));
+$('syncAuto').addEventListener('click', () => setSyncMode('auto'));
+window.addEventListener('keydown', (e) => {
+  if (!((e.ctrlKey || e.metaKey) && (e.key === 's' || e.key === 'S'))) return;
+  e.preventDefault();                                            // never the browser's "save page"
+  if (saveMode()) saveToFile();
+  else if (S.syncMode === 'auto') $('buildInfo').textContent = 'Auto mode follows the file: save it in your editor, or switch to Manual to save from here';
 });
+
+function connectFileEvents() {
+  const es = new EventSource('/api/events');
+  es.onmessage = (e) => { try { onFileEvent(JSON.parse(e.data)); } catch { /* ignore malformed */ } };
+  // the browser reconnects by itself if the server restarts; the 'hello' it sends then carries the current text
+}
 
 // ------------------------------------------------------------------ boot
 (async function boot() {
   const cfg = await (await fetch('/api/config')).json();
   S.cfg = cfg; S.name = cfg.sketchName; S.original = cfg.source; S.pins = cfg.pins;
+  S.diskText = S.baseText = cfg.source;
   $('sketchName').textContent = cfg.sketchName;
   editor.value = cfg.source;
   $('pinsText').value = JSON.stringify(cfg.pins.auto ? { auto: true } : cfg.pins, null, 2);
@@ -552,5 +665,6 @@ $('downloadBtn').addEventListener('click', () => {
     // auto mode is not editable as JSON; show hint
     $('pinsText').value = '// pins.json not used: roles guessed from firmware behaviour.\n{ "cs": [13, 27, 26, 25, 33, 32, 16], "dc": 21, "rst": 19, "sck": 18, "mosi": 23 }';
   }
+  connectFileEvents();
   await compileAndRun();
 })();

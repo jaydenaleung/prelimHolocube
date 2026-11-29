@@ -4,6 +4,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { ROOT, compileSketch, findZig, zigVersion, INSTALL_HELP, BUILD_DIR } from './compiler.js';
 import { parsePins } from './pins.js';
+import { createSketchSync } from './sketchSync.js';
 
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8',
@@ -41,6 +42,7 @@ export async function startServer({ sketchPath, pins, pinsSource, pinsFile, laye
     req.on('error', reject);
   });
   const zig = findZig();
+  const sync = createSketchSync(sketchPath);   // file <-> page: watcher + SSE events + save
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -51,13 +53,29 @@ export async function startServer({ sketchPath, pins, pinsSource, pinsFile, laye
 
       if (p === '/api/config') {
         return send(res, 200, JSON.stringify({
-          sketchName, source: fs.readFileSync(sketchPath, 'utf8'),
+          sketchName, source: sync.read(),
           pins: state.pins, pinsSource: state.pinsSource, pinsEditable: !!state.pinsFile, layerPitch: state.layerPitch,
           compiler: zig ? { path: zig, version: zigVersion() } : null, installHelp: zig ? null : INSTALL_HELP,
         }));
       }
 
-      if (p === '/api/original') return send(res, 200, fs.readFileSync(sketchPath, 'utf8'), MIME['.txt']);
+      if (p === '/api/original') return send(res, 200, sync.read(), MIME['.txt']);
+
+      // live updates: the page subscribes here and gets an event whenever the sketch (or a file next to it) changes on disk
+      if (p === '/api/events') {
+        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive',
+          'Cross-Origin-Opener-Policy': 'same-origin', 'Cross-Origin-Embedder-Policy': 'require-corp' });
+        sync.subscribe(res);
+        return undefined;
+      }
+
+      // save the editor back to the sketch file. `base` = the file text the page last saw: if the file changed since,
+      // nothing is written and the current text comes back (409), so an edit made elsewhere is never overwritten silently
+      if (p === '/api/sketch' && req.method === 'PUT') {
+        const { source, base, force } = JSON.parse(await readBody(req));
+        const r = sync.save(String(source), base == null ? null : String(base), !!force);
+        return send(res, r.ok ? 200 : 409, JSON.stringify(r));
+      }
 
       if (p === '/api/compile' && req.method === 'POST') {
         const { source, name } = JSON.parse(await readBody(req));
@@ -125,6 +143,10 @@ export async function startServer({ sketchPath, pins, pinsSource, pinsFile, laye
       return send(res, 500, JSON.stringify({ error: String(e && e.message || e) }));
     }
   });
+
+  // event-stream connections never end on their own: close them (and the watcher) when the server is closed
+  const closeServer = server.close.bind(server);
+  server.close = (cb) => { sync.stop(); return closeServer(cb); };
 
   await new Promise((resolve, reject) => {
     server.once('error', reject);
