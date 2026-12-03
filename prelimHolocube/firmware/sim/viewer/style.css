@@ -199,3 +199,20 @@ button.mini { padding: 0 7px; font-size: 11px; border-radius: 4px; text-transfor
   .editor { min-height: 320px; }
 }
 @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
+/* rotary encoder (pins.json "encoder") */
+.enc { display: grid; grid-template-columns: 62px 1fr; gap: 3px 8px; align-items: center; padding-bottom: 6px; border-bottom: 1px solid #222b3a; }
+.enc .pn { font-family: var(--mono); }
+.enc .md { color: var(--muted); font-size: 11px; font-family: var(--mono); }
+.enc .lv { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-left: 4px; background: #394357; }
+.enc .lv.hi { background: var(--ok); } .enc .lv.lo { background: #58637a; }
+.enc .act { grid-column: 2; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.enc .act label { display: inline-flex; gap: 4px; align-items: center; color: var(--muted); }
+.enc .act select { font-size: 11px; }
+.enc .knob { --a: 0deg; position: relative; width: 34px; height: 34px; border-radius: 50%; cursor: ns-resize;
+  background: radial-gradient(circle at 40% 35%, #3a465c, #1a2230 70%); border: 1px solid #3a4760; touch-action: none; }
+.enc .knob i { position: absolute; left: 50%; top: 3px; width: 2px; height: 11px; margin-left: -1px; border-radius: 1px;
+  background: var(--accent); transform-origin: 1px 14px; transform: rotate(var(--a)); transition: transform 60ms linear; }
+.enc .knob.turning { border-color: #2c4a73; }
+.enc .knob.down { box-shadow: inset 0 2px 6px #000a; background: radial-gradient(circle at 40% 40%, #2c3647, #141b26 70%); }
+.enc button.press.down { background: #1b2a40; color: var(--accent); border-color: #2c4a73; }
+.enc .encpos { font-family: var(--mono); min-width: 34px; text-align: right; }

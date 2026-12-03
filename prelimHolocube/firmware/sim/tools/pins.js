@@ -21,7 +21,8 @@ export function loadPins(sketchPath, pinsArg) {
 export function parsePins(text, where = 'pins.json') {
   let j;
   try { j = JSON.parse(text); } catch (e) { throw new Error(`${where}: invalid JSON (${e.message})`); }
-  if (j.auto === true) return { auto: true };
+  const encoder = parseEncoder(j.encoder, where);
+  if (j.auto === true) return encoder ? { auto: true, encoder } : { auto: true };
   if (!Array.isArray(j.cs) || j.cs.some((n) => !Number.isInteger(n))) throw new Error(`${where}: "cs" must be an array of GPIO numbers`);
   for (const k of ['dc', 'rst']) if (!Number.isInteger(j[k])) throw new Error(`${where}: "${k}" must be a GPIO number`);
   const out = { cs: j.cs, dc: j.dc, rst: j.rst, sck: Number.isInteger(j.sck) ? j.sck : null, mosi: Number.isInteger(j.mosi) ? j.mosi : null };
@@ -37,5 +38,24 @@ export function parsePins(text, where = 'pins.json') {
       out.i2c[addr] = v - 1;   // panel index
     }
   }
+  if (encoder) {
+    const taken = [...out.cs, out.dc, out.rst, out.sck, out.mosi, out.sda, out.scl].filter((n) => Number.isInteger(n));
+    for (const [k, v] of Object.entries(encoder)) if (taken.includes(v)) throw new Error(`${where}: encoder ${k} (GPIO${v}) is also a display pin`);
+    out.encoder = encoder;
+  }
+  return out;
+}
+
+/** "encoder": {"clk": 35, "dt": 34, "sw": 22} - a KY-040 style rotary encoder (sw optional). */
+function parseEncoder(e, where) {
+  if (e === undefined || e === null) return null;
+  if (typeof e !== 'object') throw new Error(`${where}: "encoder" must look like {"clk": 35, "dt": 34, "sw": 22}`);
+  const out = {};
+  for (const k of ['clk', 'dt', 'sw']) {
+    if (e[k] === undefined || e[k] === null) { if (k === 'sw') continue; throw new Error(`${where}: encoder needs "${k}" (a GPIO number)`); }
+    if (!Number.isInteger(e[k]) || e[k] < 0 || e[k] > 39) throw new Error(`${where}: encoder "${k}" must be a GPIO number 0-39`);
+    out[k] = e[k];
+  }
+  if (new Set(Object.values(out)).size !== Object.keys(out).length) throw new Error(`${where}: encoder pins must all be different`);
   return out;
 }

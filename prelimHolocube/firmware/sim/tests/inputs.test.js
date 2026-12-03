@@ -1,7 +1,8 @@
 // Inputs to the firmware: buttons / switches on GPIOs, interrupts, ADC voltages, pulseIn and Serial input.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { HAVE_ZIG, FIX, runSketch } from './helpers.js';
+import { HAVE_ZIG, FIX, runSketch, PINS } from './helpers.js';
+import { parsePins } from '../tools/pins.js';
 import { toEvents, parseInputSpec, makeInputChannel, sendInput, sendSerial, drainInputs, CMD, InputSchedule } from '../emulator/inputs.js';
 
 const skip = HAVE_ZIG ? false : 'zig not installed';
@@ -115,4 +116,60 @@ test('Serial RX buffer: setRxBufferSize, overflow drops bytes and is linted', { 
   assert.equal(r.avail, '16');
   assert.equal(r.got, '[abcdefghijklmnop]', 'the first 16 bytes are kept, later ones dropped');
   assert.ok(codes(run).includes('SERIAL_RX_OVERFLOW'));
+});
+
+// ---------------------------------------------------------------- rotary encoder (KY-040, pins.json "encoder")
+const ENC_PINS = { ...PINS, encoder: { clk: 35, dt: 34, sw: 22 } };
+const lastReport = (run) => {
+  const lines = run.serial.map((s) => s.line).filter((l) => /^t\d+ /.test(l));
+  return Object.fromEntries(lines.map((l) => [l.split(' ')[0], Object.fromEntries([...l.matchAll(/(\w+)=(-?\d+)/g)].map((m) => [m[1], +m[2]]))]));
+};
+
+test('encoder: specs, the command ring and pins.json', () => {
+  assert.deepEqual(parseInputSpec('encoder:3@1'), { t: 1, encoder: 3, per: 0.04, bounce: false });
+  assert.deepEqual(parseInputSpec('encoder:-2@1.5+0.01!bounce'), { t: 1.5, encoder: -2, per: 0.01, bounce: true });
+  assert.throws(() => parseInputSpec('encoder:1.5@1'), /whole number/);
+  assert.deepEqual(toEvents([{ t: 1, encoder: -4, per: 0.02 }]), [{ t: 1e6, kind: 'encoder', steps: -4, periodUs: 20000, bounce: false }]);
+  const ch = makeInputChannel();
+  sendInput(ch, CMD.ENCODER, -3, 12000, { bounce: true });
+  const out = []; drainInputs(ch, 5, out);
+  assert.deepEqual(out, [{ t: 5, kind: 'encoder', steps: -3, periodUs: 12000, bounce: true }]);
+  const p = parsePins(JSON.stringify({ ...PINS, encoder: { clk: 35, dt: 34, sw: 22 } }));
+  assert.deepEqual(p.encoder, { clk: 35, dt: 34, sw: 22 });
+  assert.deepEqual(parsePins(JSON.stringify({ ...PINS, encoder: { clk: 35, dt: 34 } })).encoder, { clk: 35, dt: 34 }, 'SW is optional');
+  assert.throws(() => parsePins(JSON.stringify({ ...PINS, encoder: { clk: 35, dt: 21 } })), /also a display pin/);
+  assert.throws(() => parsePins(JSON.stringify({ ...PINS, encoder: { clk: 35 } })), /needs "dt"/);
+});
+
+test('encoder: quadrature on CLK/DT, both decoders agree, bursts inside long host calls, push switch via std::function', { skip }, async () => {
+  const run = await runSketch(FIX('inputs_encoder.ino'), {
+    pins: ENC_PINS,
+    untilS: 5.2,
+    inputs: [
+      { t: 0.5, encoder: 5 },                              // 5 detents clockwise, 40 ms each
+      { t: 1.5, encoder: -3, per: 0.004 },                 // 3 anticlockwise, fast: 1 ms between edges (SPI calls are 32 ms)
+      { t: 2.5, encoder: 4, per: 0.01, bounce: true },     // with contact bounce
+      { t: 3.5, press: 22, dur: 0.1, active: 'low' },
+      { t: 4.2, encoder: -2, per: 0.003, bounce: true },
+    ],
+  });
+  const lines = run.serial.map((s) => s.line);
+  assert.ok(lines.includes('idle=1,1,1 float36=0'), `the module's pull-ups hold CLK/DT high; GPIO36 floats: ${lines.join(' | ')}`);
+  const r = lastReport(run);
+  assert.deepEqual(r.t1, { cw: 5, ccw: 0, q: 20, bad: 0, push: 0 }, 'a detent is one full cycle (4 steps); clockwise: DT high when CLK falls');
+  assert.deepEqual(r.t2, { cw: 5, ccw: 3, q: 8, bad: 0, push: 0 }, 'anticlockwise: DT low when CLK falls; no edge lost inside long SPI calls');
+  assert.equal(r.t3.q, 24, 'bounce goes back and forth: the state-table decoder still counts exactly');
+  assert.ok(r.t3.cw > 9, 'bounce fools the simple CLK-falling decoder, as on real hardware');
+  assert.equal(r.t4.push, 1, 'SW press reached the std::function handler (bound member function)');
+  assert.equal(r.t5.q, 16);
+  assert.equal(r.t5.bad, 0);
+  const c = codes(run);
+  assert.ok(c.includes('PIN_NO_PULL'), 'INPUT_PULLUP on GPIO36 is linted');
+  assert.deepEqual(run.warnings.filter((w) => w.code === 'PIN_NO_PULL').map((w) => w.message.slice(0, 11)), ['pinMode(36,'], 'CLK/DT are plain INPUT: no warning for them');
+});
+
+test('encoder: turning it without an "encoder" entry in pins.json is reported', { skip }, async () => {
+  const run = await runSketch(FIX('inputs_encoder.ino'), { untilS: 1.2, inputs: [{ t: 0.5, encoder: 2 }] });
+  assert.ok(codes(run).includes('NO_ENCODER'));
+  assert.equal(lastReport(run).t1.q, 0);
 });

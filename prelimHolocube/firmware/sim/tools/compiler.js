@@ -7,6 +7,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { ino2cpp } from './ino2cpp.js';
 import { usesU8g2, buildU8g2, U8G2_INSTALL_HELP } from './libraries.js';
+import { buildLibcxx, libcxxPaths } from './libcxx.js';
 
 export const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const BUILD_DIR = process.env.HOLO_BUILD_DIR ? path.resolve(process.env.HOLO_BUILD_DIR) : path.join(ROOT, 'build');   // override: e.g. a cold-cache test run
@@ -95,7 +96,11 @@ function run(cmd, args, opts) {
 // What the Arduino-ESP32 build defines, so sketches and libraries take their ESP32 code paths
 export const ARDUINO_DEFINES = ['-DARDUINO=10819', '-DESP32', '-DARDUINO_ARCH_ESP32', '-DESP_PLATFORM', '-DARDUINO_ESP32_DEV',
   '-DARDUINO_BOARD="ESP32_DEV"', '-DF_CPU=240000000L', '-DHOLOCUBE_SIM=1'];
-const CXXFLAGS = ['-x', 'c++', '-std=gnu++17', '-target', 'wasm32-wasi', '-O2', '-fno-exceptions', '-fno-rtti',
+// Like arduino-esp32 3.x (tools/esp32-libs/<ver>/flags/cpp_flags): C++20 (gnu++2a), exceptions on, RTTI off.
+// Compiled with `zig c++`, which brings libc++ (the C++ standard library: <vector>, <string>, <map>, <functional> ...).
+// WebAssembly exceptions are not available in this toolchain: try/catch compiles, but a throw ends the firmware with
+// an error instead of reaching the catch (see shim/cxxabi_sim.cpp).
+const CXXFLAGS = ['-x', 'c++', '-std=gnu++2a', '-target', 'wasm32-wasi', '-O2', '-fexceptions', '-fno-rtti',
   '-fno-threadsafe-statics', '-Wall', '-Wno-unused-variable', ...ARDUINO_DEFINES];
 // third-party library sources: no warnings (they are not the user's code), one section per symbol so the
 // linker drops every font / display driver the sketch does not use
@@ -134,7 +139,7 @@ async function doCompile(source, name, sketchDir, onProgress) {
   const sib = sketchSiblings(sketchDir, name);
   const sibContent = [...sib.headers, ...sib.sources].map((f) => f + ':' + sha(fs.readFileSync(path.join(sketchDir, f))));
   const wantsU8g2 = usesU8g2(source);
-  const hash = sha(source, name, sh, wantsU8g2 ? 'u8g2' : '', ...sibContent).slice(0, 32);
+  const hash = sha(source, name, sh, CXXFLAGS.join(' '), wantsU8g2 ? 'u8g2' : '', ...sibContent).slice(0, 32);
   const dir = path.join(BUILD_DIR, 'cache', hash);
   const wasm = path.join(dir, 'sketch.wasm');
   const logFile = path.join(dir, 'build.log');
@@ -155,7 +160,10 @@ async function doCompile(source, name, sketchDir, onProgress) {
     const obj = path.join(BUILD_DIR, `shim-${sh.slice(0, 16)}-${f.replace(/\.cpp$/, '')}.o`);
     if (!fs.existsSync(obj)) {
       const tmp = `${obj}.${tmpTag()}.tmp`;
-      const r = await run(zig, ['cc', ...CXXFLAGS, '-I', SHIM_DIR, '-c', path.join(SHIM_DIR, f), '-o', tmp], { env, cwd: BUILD_DIR });
+      const flags = f === 'cxxabi_sim.cpp'
+        ? [...CXXFLAGS.map((x) => (x === '-fno-rtti' ? '-frtti' : x)), '-I', path.join(libcxxPaths(zig).abi, 'src')]
+        : CXXFLAGS;
+      const r = await run(zig, ['c++', ...flags, '-I', SHIM_DIR, '-c', path.join(SHIM_DIR, f), '-o', tmp], { env, cwd: BUILD_DIR });
       log += r.out;
       if (r.code !== 0) { rmQuiet(tmp); return fail(hash, log, name, t0, `shim/${f} failed to build`); }
       publish(tmp, obj);
@@ -163,9 +171,11 @@ async function doCompile(source, name, sketchDir, onProgress) {
     shimObjs.push(obj);
   }
 
-  // 2. libraries the sketch includes (built once, cached)
+  // 2. libraries the sketch includes (built once, cached), and the C++ standard library (always: Arduino.h uses it)
   const includeDirs = [SHIM_DIR];
   const archives = [];
+  const cxx = await buildLibcxx({ zig, run, env, buildDir: BUILD_DIR, onProgress });
+  if (!cxx.ok) { log += cxx.log; return fail(hash, log, name, t0, 'the C++ standard library failed to build (see the raw log)'); }
   let libInfo = null;
   if (wantsU8g2) {
     const lib = await buildU8g2({ zig, run, env, buildDir: BUILD_DIR, shimDir: SHIM_DIR, shimHash: sh,
@@ -188,7 +198,7 @@ async function doCompile(source, name, sketchDir, onProgress) {
   const { cpp } = ino2cpp(source, name);
   fs.writeFileSync(cppPath, cpp);
   const objPath = path.join(work, 'sketch.o');
-  const c = await run(zig, ['cc', ...CXXFLAGS, ...incArgs, '-c', 'sketch.cpp', '-o', 'sketch.o'], { env, cwd: work });
+  const c = await run(zig, ['c++', ...CXXFLAGS, ...incArgs, '-c', 'sketch.cpp', '-o', 'sketch.o'], { env, cwd: work });
   log += c.out;
   if (c.code !== 0) return fail2(hash, log, name, t0);
   const extraObjs = [];
@@ -196,14 +206,15 @@ async function doCompile(source, name, sketchDir, onProgress) {
     const obj = path.join(work, `sib-${f.replace(/[^\w.-]/g, '_')}.o`);
     const isC = /\.c$/i.test(f);
     const flags = isC ? ['-x', 'c', '-std=gnu11', '-target', 'wasm32-wasi', '-O2', '-Wall', ...ARDUINO_DEFINES] : CXXFLAGS;
-    const r = await run(zig, ['cc', ...flags, ...incArgs, '-c', path.join(sketchDir, f), '-o', obj], { env, cwd: work });
+    const r = await run(zig, [isC ? 'cc' : 'c++', ...flags, ...incArgs, '-c', path.join(sketchDir, f), '-o', obj], { env, cwd: work });
     log += r.out;
     if (r.code !== 0) return fail2(hash, log, name, t0);
     extraObjs.push(obj);
   }
 
   // 4. link (archives last; unused library code and fonts are dropped)
-  const l = await run(zig, ['cc', '-target', 'wasm32-wasi', ...shimObjs, objPath, ...extraObjs, ...archives, '-o', 'sketch.wasm',
+  // `zig cc`, not `zig c++`: the C++ standard library is our own archive (see tools/libcxx.js), always last
+  const l = await run(zig, ['cc', '-target', 'wasm32-wasi', ...shimObjs, objPath, ...extraObjs, ...archives, cxx.archive, '-o', 'sketch.wasm',
     '-Wl,-z,stack-size=262144', '-Wl,--gc-sections', '-Wl,--export-table'], { env, cwd: work });   // table: interrupt handlers
   log += l.out;
   if (l.code !== 0) return fail2(hash, log, name, t0);

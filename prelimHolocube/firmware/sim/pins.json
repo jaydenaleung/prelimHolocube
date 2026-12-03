@@ -1,8 +1,9 @@
 {
-  "_comment": "Placeholder pin map for the 7-panel Holocube v3. CS entries are in board order 1..7. Edit freely; no recompile is needed, just restart the run. Use --pins auto to make the simulator guess instead.",
+  "_comment": "Pin map for the 7-panel Holocube v3 (ESP32 DevKit V1). CS entries are in board order 1..7. encoder = the KY-040 rotary encoder (CLK, DT, push switch SW). Edit freely; no recompile is needed, just restart the run. Use --pins auto to make the simulator guess the display pins instead.",
   "cs": [13, 27, 26, 25, 33, 32, 16],
   "dc": 21,
   "rst": 19,
   "sck": 18,
-  "mosi": 23
+  "mosi": 23,
+  "encoder": { "clk": 35, "dt": 34, "sw": 22 }
 }

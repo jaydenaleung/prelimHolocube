@@ -74,7 +74,7 @@ export async function buildU8g2({ zig, run, env, buildDir, shimDir, shimHash, cF
   const rmWork = () => { try { fs.rmSync(work, { recursive: true, force: true }); } catch { /* ignore */ } };
   fs.mkdirSync(work, { recursive: true });
   const jobs = [
-    ...cppFiles.map((f) => ({ file: path.join(src, f), obj: path.join(work, f.replace(/\.cpp$/, '.o')), args: [...cxxFlags, '-I', shimDir, '-I', src] })),
+    ...cppFiles.map((f) => ({ file: path.join(src, f), obj: path.join(work, f.replace(/\.cpp$/, '.o')), cxx: true, args: [...cxxFlags, '-I', shimDir, '-I', src] })),
     ...cFiles.map((f) => ({ file: path.join(clib, f), obj: path.join(work, f.replace(/\.c$/, '.o')), args: [...cFlags, '-I', clib] })),
   ];
   // the font file is ~30 MB of source: start it first so it overlaps with everything else
@@ -83,7 +83,7 @@ export async function buildU8g2({ zig, run, env, buildDir, shimDir, shimHash, cF
   let log = '';
   onProgress(`building U8g2 ${version} (one-time, ${jobs.length} files) ...`);
   const results = await pool(jobs, Math.max(2, Math.min(8, os.cpus().length)), async (j) => {
-    const r = await run(zig, ['cc', ...j.args, '-c', j.file, '-o', j.obj], { env, cwd: work });
+    const r = await run(zig, [j.cxx ? 'c++' : 'cc', ...j.args, '-c', j.file, '-o', j.obj], { env, cwd: work });
     done++;
     if (done % 20 === 0 || done === jobs.length) onProgress(`building U8g2: ${done}/${jobs.length}`);
     return { ...j, ...r };

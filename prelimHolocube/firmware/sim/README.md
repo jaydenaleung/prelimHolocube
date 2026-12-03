@@ -48,7 +48,8 @@ node tools/headless.js examples/seven_panel_volume_demo.ino --until 165 --out ou
 ## Pins: `pins.json`
 
 ```json
-{ "cs": [13, 27, 26, 25, 33, 32, 16], "dc": 21, "rst": 19, "sck": 18, "mosi": 23 }
+{ "cs": [13, 27, 26, 25, 33, 32, 16], "dc": 21, "rst": 19, "sck": 18, "mosi": 23,
+  "encoder": { "clk": 35, "dt": 34, "sw": 22 } }
 ```
 
 `cs` is in board order 1..7 (display 1 = layer 0 ... display 7 = layer 6). Lookup order: `--pins <file>`, `pins.json`
@@ -67,6 +68,9 @@ Optional I2C fields (for `_HW_I2C` / `_SW_I2C` constructors and plain `Wire`):
 on real hardware. `sda`/`scl` default to the ESP32's 21/22 and are also the pins software I2C is decoded from. Software
 SPI is decoded from `sck`/`mosi`. A sketch wired differently from the 7-panel stack (a single-panel test, an I2C test)
 should get its own `pins.json` next to it, or `--pins auto`.
+
+`encoder` is the board's KY-040 rotary encoder (see [Rotary encoder](#rotary-encoder)); `sw` is optional. Leave the
+entry out if nothing is connected. It also works next to `"auto": true`.
 
 `--pins auto` works out CS and D/C by watching the traffic rather than by order: D/C is the pin that changes level while
 bytes keep flowing and the other stays low; a pin that rises and falls between bytes (or while another output gets
@@ -148,6 +152,27 @@ button pins to `u8g2.begin(select, next, prev, up, down, home)` and they show up
 **Not emulated:** display controllers other than the SH1107 (their constructors compile and run, but their commands are
 interpreted as SH1107 commands, with `UNKNOWN_CMD` warnings).
 
+## C++ standard library
+
+Sketches compile as C++ with the same language settings as arduino-esp32 3.x: `-std=gnu++2a`, exceptions on, RTTI off.
+The full C++ standard library is there (libc++ from Zig, built for the simulator): `<vector>`, `<map>`,
+`<unordered_map>`, `<string>`, `<algorithm>`, `<functional>`, `<memory>`, `<optional>`, `<variant>`, `<array>`,
+`<sstream>`, `<regex>`, `<bitset>`, `<atomic>`, `<numeric>` and so on.
+
+* `std::cout` / `printf` / `stdout` go to the Serial console, as on the ESP32.
+* `<chrono>` clocks follow virtual time; `<random>`'s `std::random_device` is seeded like the rest of the run.
+* `Arduino.h` takes `min`, `max`, `abs` and `round` from the standard library (`using std::min;` ...), exactly like the
+  ESP32 core, so `min(a, b)` with two different types (`min(x, 10UL)` with an `int x`) is a compile error here too.
+  `_min`, `_max`, `_abs`, `constrain` are still macros.
+* `#include <FunctionalInterrupt.h>` gives `attachInterrupt(pin, std::function<void()>, mode)`, so a lambda that
+  captures state or `std::bind(&Class::method, this)` can be an interrupt handler.
+* The first build after installing builds the library once (about 30 s, cached in `build/lib-cxx-*`).
+
+Two limits: **a `throw` always ends the run.** WebAssembly exceptions are not available in this compiler, so `catch`
+blocks can never run; the simulator stops with the exception's type and `what()` (`C++ exception thrown:
+std::out_of_range ("vector")`). On the ESP32 a matching `catch` would handle it. **No threads**: `std::thread`,
+`std::mutex`, `std::condition_variable` and `std::future` are not available (FreeRTOS tasks are not emulated either).
+
 ## Inputs
 
 Buttons, switches, potentiometers and Serial input, in the page and in scripted (headless / test) runs.
@@ -167,11 +192,15 @@ release it (`z`). Reading a floating `INPUT` pin warns (`FLOATING_INPUT`) and re
 **Emulated API** (ESP32 core 3.x behaviour):
 
 * `digitalRead`. Polling loops such as `while (digitalRead(BTN));` advance virtual time and feed the watchdog.
+  GPIO34-39 are input-only and have no pull resistors: `INPUT_PULLUP` / `INPUT_PULLDOWN` there leave the pin floating
+  and are linted (`PIN_NO_PULL`).
 * `attachInterrupt`, `attachInterruptArg`, `detachInterrupt`, `digitalPinToInterrupt`, with modes `RISING`, `FALLING`,
-  `CHANGE`, `ONLOW`, `ONHIGH` (`_WE` too), plus `interrupts()` / `noInterrupts()`. Handlers run with about 2 us of latency
-  at the next point where the simulator gets control: any `delay`, `millis`, `digitalRead`, SPI or Serial call. A
-  pending interrupt is held while interrupts are off and runs once when they come back on. `delay()` or Serial output
-  inside a handler are linted (`DELAY_IN_ISR`, `SERIAL_IN_ISR`).
+  `CHANGE`, `ONLOW`, `ONHIGH` (`_WE` too), plus `interrupts()` / `noInterrupts()`, and the `std::function` form from
+  `<FunctionalInterrupt.h>`. Handlers run with about 2 us of latency at the next point where the simulator gets control:
+  any `delay`, `millis`, `digitalRead`, SPI or Serial call. Input edges wait for the handler of the previous edge, so a
+  quick burst of edges (an encoder turn, contact bounce) that arrives during one long SPI transfer still reaches the
+  handler one edge at a time. A pending interrupt is held while interrupts are off and runs once when they come back
+  on. `delay()` or Serial output inside a handler are linted (`DELAY_IN_ISR`, `SERIAL_IN_ISR`).
 * `analogRead`, `analogReadMilliVolts`, `analogReadResolution`, `analogSetWidth`, `analogSetAttenuation`,
   `analogSetPinAttenuation`. The ADC is modelled as linear: 0 V up to the full scale of the attenuation reads 0-4095
   (11 dB: 3.1 V, 6 dB: 2.2 V, 2.5 dB: 1.5 V, 0 dB: 1.1 V), then shifted to the chosen resolution. The real ADC bends
@@ -184,6 +213,21 @@ release it (`z`). Reading a floating `INPUT` pin warns (`FLOATING_INPUT`) and re
   (default 1000 ms). Blocking reads wait in virtual time. The RX buffer holds 256 bytes (`Serial.setRxBufferSize()` changes it);
   overflow is linted (`SERIAL_RX_OVERFLOW`). `Serial1` / `Serial2` only transmit.
 
+### Rotary encoder
+
+The board's KY-040 (CLK = GPIO35, DT = GPIO34, SW = GPIO22 in the default `pins.json`) has its own widget at the top of
+the *Inputs* panel: turn it one detent at a time with the arrow buttons (Shift: 5), the mouse wheel over the knob, or
+the arrow keys when the knob has focus; **push** (or Space on the knob, or a middle click) presses the shaft. The widget
+shows CLK / DT / SW levels and how many detents it has been turned; **speed** sets how fast a detent goes by (slow 120 ms,
+normal 40 ms, fast 12 ms), **bounce** adds contact glitches to every edge.
+
+The model is the module's: one full quadrature cycle per detent, both lines high at rest (the module's 10k pull-ups, so
+`pinMode(35, INPUT)` is right; GPIO34/35 have no internal pulls). Turning clockwise, CLK leads: CLK falls, DT falls,
+CLK rises, DT rises, a quarter detent apart; anticlockwise DT leads. So on a falling CLK edge DT reads HIGH for
+clockwise and LOW for anticlockwise, and a 4-step state-table decoder counts 4 per detent. The push switch connects SW to
+GND; its pull-up on the module is often not fitted, so use `INPUT_PULLUP`. Turns queue behind each other.
+`examples/encoder_demo/encoder_demo.ino` moves a marker through the 7 layers with it.
+
 **Scripted inputs.** Headless runs take `--input` (repeatable, times in virtual seconds):
 
 ```bash
@@ -193,8 +237,10 @@ node tools/headless.js examples/inputs_demo/inputs_demo.ino --until 3 \
 ```
 
 `press:<pin>@<t>[+<duration, default 0.1>][!bounce]`, `level:<pin>=0|1|z@<t>`, `analog:<pin>=<mV>@<t>`,
-`serial:<text>@<t>` (`\n`, `\r`, `\t` escapes). From code, `runHeadless({ ..., inputs: [{ t: 0.5, press: 0, dur: 0.2 },
-{ t: 1, serial: "42\n" }, { t: 0, analog: 34, mv: 1650 }, { t: 2, level: 4, value: null }] })`.
+`serial:<text>@<t>` (`\n`, `\r`, `\t` escapes), `encoder:<detents>@<t>[+<seconds per detent, default 0.04>][!bounce]`
+(negative = anticlockwise; push the shaft with `press:22@<t>`). From code, `runHeadless({ ..., inputs: [{ t: 0.5,
+press: 0, dur: 0.2 }, { t: 1, serial: "42\n" }, { t: 0, analog: 34, mv: 1650 }, { t: 2, level: 4, value: null },
+{ t: 3, encoder: -2, per: 0.02, bounce: true }] })`.
 
 ## Glass view
 
@@ -280,12 +326,14 @@ Every item is a unit test (`tests/lint.test.js`) and most also run through a del
 | `I2C_NACK`, `I2C_FAST`, `I2C_NOT_BEGUN` | write to an address with no panel; clock above 400 kHz; `Wire` used before `begin()` |
 | `SW_SPI`, `SW_I2C`, `SPI_DEFAULT_PINS` | info: bit-banged bus detected; `SPI.begin()` used the default VSPI pins |
 | `FLOATING_INPUT`, `READ_NOT_GPIO`, `ANALOG_NOT_ADC` | `digitalRead` of an `INPUT` pin nothing drives (info); of a pin never set with `pinMode`; `analogRead` on a pin without ADC |
+| `PIN_NO_PULL`, `NO_ENCODER` | `INPUT_PULLUP` / `INPUT_PULLDOWN` on GPIO34-39, which have no pull resistors (info if something external drives the pin); the encoder was turned but `pins.json` has no `encoder` |
 | `DELAY_IN_ISR`, `SERIAL_IN_ISR`, `SERIAL_RX_OVERFLOW` | `delay()` / Serial output inside an interrupt handler; more Serial bytes arrived than the RX buffer holds (256, or `setRxBufferSize()`) |
 
 ## How it works
 
 ```
-sketch.ino --ino2cpp--> sketch.cpp --zig cc (wasm32-wasi)--> sketch.wasm    (cached by hash)
+sketch.ino --ino2cpp--> sketch.cpp --zig c++ (wasm32-wasi)--> sketch.wasm   (cached by hash)
+                                        + libc++ / libc++abi (tools/libcxx.js, built once)
                                                                   |
 shim/Arduino.h, SPI.h, Wire.h  -> hc_* imports ->  emulator/host.js (virtual clock, WASI shim, watchdogs)
                                                   |
@@ -300,6 +348,10 @@ shim/Arduino.h, SPI.h, Wire.h  -> hc_* imports ->  emulator/host.js (virtual clo
 * Builds define what Arduino-ESP32 defines (`ARDUINO=10819`, `ESP32`, `ARDUINO_ARCH_ESP32`, `ESP_PLATFORM`,
   `F_CPU=240000000L`), so sketches and libraries take their ESP32 code paths. Headers next to the sketch can be
   `#include`d; extra `.c`/`.cpp` files are compiled only when the sketch sits in a folder of its own name (the Arduino rule).
+* `zig c++` would build libc++ by itself at link time, but Zig 0.13 fails at that for wasm32-wasi, so
+  `tools/libcxx.js` builds an archive once from Zig's own libc++ / libc++abi sources, without the thread code and the
+  unwinder-based exception code. `shim/cxxabi_sim.cpp` replaces `__cxa_throw` and friends: it reports the exception
+  and stops the run.
 * `tools/ino2cpp.js` replicates Arduino's prototype generation (every global function gets a prototype inserted before
   the first function, after your typedefs/structs) and emits `#line` directives.
 * The firmware runs synchronously in a Worker. Instead of Asyncify, every time-consuming import advances the virtual
@@ -325,7 +377,7 @@ resistor (1 MOhm = 1.0, 750 kOhm = 1.33x).
 ## Tests
 
 ```bash
-npm test          # ~40 s: unit + integration (real demo, glass model, u8g2; first run also builds U8g2)
+npm test          # ~50 s: unit + integration (real demo, glass model, u8g2; first run also builds U8g2 and libc++)
 ```
 
 Build products are cached in `build/` (set `HOLO_BUILD_DIR` to use another directory, e.g. an empty one to test a cold
@@ -348,12 +400,17 @@ tabs compiling the same thing never read a half-written object, archive or `.was
   `noInterrupts`, `detachInterrupt`), the ADC model (resolution, attenuation, saturation, non-ADC pin), `pulseIn`, and
   the Serial `Stream` API (parseInt/parseFloat/readStringUntil/find/readBytesUntil/timeouts), plus the input spec parser
   and the page-to-worker command ring.
+* `inputs.test.js` also covers the rotary encoder: idle levels, both decoders (CLK-falling and a 4-step state table)
+  clockwise and anticlockwise, fast turns inside 32 ms SPI calls without a lost edge, bounce, the push switch through a
+  `std::function` handler, `PIN_NO_PULL` and `NO_ENCODER`.
+* `cxx.test.js`: the C++ standard library in a sketch (containers, iostream to Serial, chrono in virtual time, random,
+  regex, `std::function`, `unique_ptr`, virtual calls) and the exception report.
 * `sync.test.js`: file sync: an edit on disk reaches the page as an event (headers next to the sketch too, unrelated
   files ignored), Save keeps CRLF line endings, and a Save over a newer file on disk is refused unless forced.
 * `server.test.js`: the `/api/compile` contract (error -> fix -> new behaviour -> revert from cache), isolation headers.
 
 The in-page behaviours (compile button hidden/shown, failed build leaves the old build running, error panel, hang
-report, pause, speed, Inputs panel buttons / hold / slider, Serial send, inputs kept across a restart) were exercised by hand in a real browser, not by automated UI tests.
+report, pause, speed, Inputs panel buttons / hold / slider, encoder widget, Serial send, inputs kept across a restart) were exercised by hand in a real browser, not by automated UI tests.
 
 ## Limitations / not done
 
@@ -362,6 +419,7 @@ report, pause, speed, Inputs panel buttons / hold / slider, Serial send, inputs 
   `ESP.*` basics are). A missing symbol shows up as an ordinary build error.
 * Interrupts preempt the sketch only where it calls into the simulator (see [Inputs](#inputs)), not in the middle of
   pure computation. `analogWrite`/LEDC, touch pins, hardware timers and the second core are not emulated.
+* C++ exceptions: `throw` works but `catch` never runs (the run stops at the throw). No `std::thread` / `std::mutex`.
 * `libm` is musl's, not newlib's: float results can differ from the ESP32 in the last bit.
 * Start-line / display-offset (`D3`, `DC`) semantics are a best guess (shift of the RAM row, offset added), unverified.
 * Orientation: the default `0xA0`/`0xC0` mapping (RAM column c / row r shown at x = c, y = r) and the 2.5 mm layer
