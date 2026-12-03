@@ -9,9 +9,13 @@
 
 #include <U8g2lib.h>
 #include <SPI.h>
+#include <string.h>
+#include <vector> // only on ESP32
+#include "Equation.h"
+#include "Vec3.h"
 
 
-// ---------------- Constants ----------------
+// ---------------- Constants and Variables ----------------
 
 // Configuration
 #define SPI_HZ    1000000   // Clock speed; 1 MHz = proven speed
@@ -28,11 +32,17 @@
 // Chip select pins
 const uint8_t CS_PINS[NUM_PANELS] = {13, 27, 26, 25, 33, 32, 16};
 
-// Hardware Constants
+// Hardware Vars
 const float PX_LENGTH = 128;
 const float MM_LENGTH = 20.14;   // length of the active area
 const float LAYER_PITCH_MM = 2.5; // distance between neighbouring panels (centre to centre)
+const float RW_PX_PITCH = MM_LENGTH / PX_LENGTH; // real life pitch between pixels on the display
 
+// System Vars
+float window_x, window_y, window_z, window_hx, window_hy, window_hz; // XYZ window size (hl is 1/2 length)
+const int AXIS_L = 100; // length of xy axes in pixels (hl is 1/2 length)
+const int AXIS_HL = AXIS_L / 2;
+const int AXIS_ZL = 7; // fixed; length of z axis in pixels (hl is 1/2 length)
 
 // ---------------- U8G2 Objects ----------------
 
@@ -107,29 +117,34 @@ void setup_draw() {
   }
 }
 
-void axes(Panel &p, uint8_t pn) {
-  int axis_l = 100; // length of axes
-  int axis_hl = axis_l/2;
+void loop_draw() {
 
+}
+
+// ---------------- Main Methods ----------------
+
+void axes(Panel &p, uint8_t pn) {
   int l = 3; // length of tick mark
   int lo = l - 1; // how much to offset tick start/end from midpoint (64)
 
   int pitch = 20; // between tick marks
-  int n = axis_hl / pitch; // number of ticks on each side
+  int n = AXIS_HL / pitch; // number of ticks on each side
+  float rw_tick_pitch = (float)pitch * RW_PX_PITCH; // real life pitch between ticks
 
-  double rw_px_pitch = MM_LENGTH / PX_LENGTH; // real life pitch between pixels on the display
-  double rw_tick_pitch = (double)pitch * rw_px_pitch; // real life pitch between ticks
+  window_x = window_y = (float)AXIS_L / pitch;
+  window_z = 3 * LAYER_PITCH_MM / rw_tick_pitch; // slightly shorter than xy axes
+  window_hx = window_x / 2;
+  window_hy = window_y / 2;
+  window_hz = window_z / 2;
 
   bool endcaps = true; // notches at the end of the axes
 
-  p.setFont(u8g2_font_4x6_tn);  // numeric-only font: digits, space, + , - . / :
-
   if (pn == 3) { // middle panel
     // x-axis
-    p.drawLine(64-axis_hl, 64, 64+axis_hl, 64); // axis
+    p.drawLine(64-AXIS_HL, 64, 64+AXIS_HL, 64); // axis
     if (endcaps) {
-      p.drawLine(64-axis_hl, 63, 64-axis_hl, 65); // left endcap
-      p.drawLine(64+axis_hl, 63, 64+axis_hl, 65); // right endcap
+      p.drawLine(64-AXIS_HL, 63, 64-AXIS_HL, 65); // left endcap
+      p.drawLine(64+AXIS_HL, 63, 64+AXIS_HL, 65); // right endcap
     }
     for (int i = -n; i <= n; i++) {
       if (i == 0) continue; // prevent overlapping
@@ -142,10 +157,10 @@ void axes(Panel &p, uint8_t pn) {
     }
 
     // y-axis
-    p.drawLine(64, 64-axis_hl, 64, 64+axis_hl); // axis
+    p.drawLine(64, 64-AXIS_HL, 64, 64+AXIS_HL); // axis
     if (endcaps) {
-      p.drawLine(63, 64-axis_hl, 65, 64-axis_hl); // left endcap
-      p.drawLine(63, 64+axis_hl, 65, 64+axis_hl); // right endcap
+      p.drawLine(63, 64-AXIS_HL, 65, 64-AXIS_HL); // left endcap
+      p.drawLine(63, 64+AXIS_HL, 65, 64+AXIS_HL); // right endcap
     }
     for (int i = -n; i <= n; i++) {
       if (i == 0) continue; // prevent overlapping
@@ -159,6 +174,12 @@ void axes(Panel &p, uint8_t pn) {
 
     // // z-axis (just the 0 label, optional)
     // draw_label(p, 64 + lo + 2, 64 + p.getAscent() / 2 - 2 * lo, 0, false);
+
+    // Axis Labels
+    p.setFont(u8g2_font_5x7_tr);
+    p.drawStr(5, 67, "X");  // X label (y is the baseline)
+    p.drawStr(62, 10, "Y");  // Y label
+    
   } else {
     // z-axis
     // Draw tick mark
@@ -166,6 +187,12 @@ void axes(Panel &p, uint8_t pn) {
 
     // Draw number label in x/y tick units: panel distance from the middle / real length of one x/y tick
     draw_label(p, 64 + lo + 2, 64 + p.getAscent() / 2 - 2 * lo, (pn - 3) * LAYER_PITCH_MM / rw_tick_pitch, false);
+
+    // Z Axis Label
+    if (pn == NUM_PANELS - 1) {
+      p.setFont(u8g2_font_5x7_tr);
+      p.drawStr(68, 72, "Z"); // Z label
+    }
   }
 }
 
@@ -173,6 +200,8 @@ void axes(Panel &p, uint8_t pn) {
 // Rounds to at most 2 decimal places (0.79, -2.38) and drops trailing zeros, so whole numbers print without a decimal point.
 // centered = true: x is the horizontal center of the text; false: x is its left edge.
 void draw_label(Panel &p, int x, int y, float value, bool centered) {
+  p.setFont(u8g2_font_4x6_tn);  // numeric-only font: digits, space, + , - . / :
+
   char buf[12];
   snprintf(buf, sizeof(buf), "%.2f", value);  // "-" is ASCII 0x2D, "." is 0x2E
 
@@ -213,3 +242,86 @@ void reset_all() {
   digitalWrite(PIN_RST, LOW);  delay(100);
   digitalWrite(PIN_RST, HIGH); delay(100);
 }
+
+// Array length() helper function
+template <typename T, size_t N>
+size_t length(const T (&)[N]) {
+  return N;
+}
+
+
+// ---------------- Classes and Structs ----------------
+
+// Vec3 (3D vector struct + arithmetic) is in Vec3.h
+
+// 3D graph struct including set of active points
+// Note: valid math symbols: x, y, z, 0-9, +, -, *, /, ^, (, ), =, ., e, pi, sin, cos, tan, log_10, ln; extension: trig cofunctions, all inverse trig
+struct Graph {
+  // Note: points[i][j][k] is now bit-packed into active_bits[] to save RAM and dynamically computed from the pitch
+  static const int N_POINTS = AXIS_L * AXIS_L * AXIS_ZL; // number of possible points
+  uint8_t active_bits[(N_POINTS + 7) / 8]; // 1 bit per point; 'on' points are on the graph of the equation (~8.75 KB)
+  float pitch_x, pitch_y, pitch_z; // axis units per pixel (set in constructor)
+  float tolerance; // how much the exact display point can be off by the exact equation point
+
+  Graph(Equation eq) { // must be called after axes() to use window variables
+    pitch_x = window_x / AXIS_L; // x-axis units per pixel
+    pitch_y = window_y / AXIS_L; // y-axis units per pixel
+    pitch_z = window_z / AXIS_ZL; // z-axis units per pixel (7 screens in z direction)
+
+    // Decide which points are on the graph
+    for (int i = 0; i < AXIS_L; i++) { // X val
+      for (int j = 0; j < AXIS_L; j++) { // Y val
+        for (int k = 0; k < AXIS_ZL; k++) { // Z val
+          Vec3 x = point(i, j, k);
+          Vec3 q = dist_to_surface(eq, x);
+          set_active(i, j, k, fabs(q.x - x.x) <= RW_PX_PITCH && fabs(q.y - x.y) <= RW_PX_PITCH && fabs(q.z - x.z) <= LAYER_PITCH_MM);
+        }
+      }
+    }
+  }
+
+  // Coordinates of display point (i, j, k), starting from top-left-back corner; computed instead of stored to save RAM
+  Vec3 point(int i, int j, int k) const {
+    return {pitch_x * i - window_hx, pitch_y * j - window_hy, pitch_z * k - window_hz}; // linear function
+  }
+
+  // Bit-packed access to the on/off value of point (i, j, k)
+  static int bit_index(int i, int j, int k) { return (i * AXIS_L + j) * AXIS_ZL + k; }
+
+  bool is_active(int i, int j, int k) const {
+    int b = bit_index(i, j, k);
+    return active_bits[b >> 3] & (1 << (b & 7));
+  }
+
+  void set_active(int i, int j, int k, bool on) {
+    int b = bit_index(i, j, k);
+    if (on) active_bits[b >> 3] |=  (1 << (b & 7));
+    else    active_bits[b >> 3] &= ~(1 << (b & 7));
+  }
+
+  // Use Newton's method to determine roots of implicit function of the equation, related to the distance from the point q to the surface of the equation
+  Vec3 dist_to_surface(Equation f, Vec3 x) {
+    const float tol = 1e-3; // tolerance for distance to root
+    const float h = 1e-3; // step for central-difference derivatives (larger than 1e-6 to avoid float rounding noise)
+    const float eps = 1e-12; // very small value to avoid div by 0
+    const int max_iter = 50; // give up if Newton's method doesn't converge
+
+    Vec3 q = x;
+
+    for (int it = 0; it < max_iter && fabs(f.input(q)) > tol; it++) {
+      Vec3 grad = {
+        (f.input(q.x + h, q.y, q.z) - f.input(q.x - h, q.y, q.z)) / (2*h),
+        (f.input(q.x, q.y + h, q.z) - f.input(q.x, q.y - h, q.z)) / (2*h),
+        (f.input(q.x, q.y, q.z + h) - f.input(q.x, q.y, q.z - h)) / (2*h),
+      };
+      q -= (f.input(q) / (sq_norm(grad) + eps)) * grad;
+    }
+
+    return q;
+  }
+
+  // Helper function: 3D squared norm
+  float sq_norm(Vec3 p) {
+    return p.x*p.x + p.y*p.y + p.z*p.z;
+  }
+};
