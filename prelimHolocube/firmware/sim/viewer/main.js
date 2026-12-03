@@ -265,22 +265,91 @@ function replayInputs() {
   for (const [pin, mv] of S.analogSet) sendInput(S.inCh, CMD.ANALOG, pin, mv);
 }
 
+// the rotary encoder from pins.json ("encoder": {clk, dt, sw}); its pins get their own widget, not button rows
+const encoderOf = (inp) => inp.encoder || (S.pins && S.pins.encoder) || null;
+const ENC_SPEEDS = { slow: 120000, normal: 40000, fast: 12000 };   // us per detent
+S.encSpeed = 'normal';
+function turnEncoder(steps, bounce) {
+  if (!S.inCh || !steps) return;
+  sendInput(S.inCh, CMD.ENCODER, steps, ENC_SPEEDS[S.encSpeed] || 40000, { bounce });
+}
+
 function inputLists(inp) {
   const dig = new Set([...Object.keys(inp.pins || {}), ...Object.keys(inp.isr || {})].map(Number));
+  const enc = encoderOf(inp);
+  if (enc) for (const p of [enc.clk, enc.dt, enc.sw]) dig.delete(p);
   const ana = new Set((inp.analog || []).map(Number));
   for (const [p, k] of S.manual) (k === 'analog' ? ana : dig).add(p);
   for (const p of S.analogSet.keys()) ana.add(p);
   for (const p of S.held.keys()) dig.add(p);
-  return { dig: [...dig].sort((a, b) => a - b), ana: [...ana].sort((a, b) => a - b) };
+  return { dig: [...dig].sort((a, b) => a - b), ana: [...ana].sort((a, b) => a - b), enc };
 }
 
-function buildInputs(dig, ana) {
+function encoderHtml(enc) {
+  return `<div class="enc" data-kind="e">
+      <span class="pn">Encoder</span><span class="md">CLK ${enc.clk}<i class="lv" data-p="${enc.clk}"></i> · DT ${enc.dt}<i class="lv" data-p="${enc.dt}"></i>${enc.sw != null ? ` · SW ${enc.sw}<i class="lv" data-p="${enc.sw}"></i>` : ''}</span>
+      <div class="act">
+        <button type="button" class="ghost mini encl" title="One detent anticlockwise (Shift: 5)" aria-label="Turn anticlockwise">&#x21BA;</button>
+        <div class="knob" tabindex="0" role="slider" aria-label="Rotary encoder: scroll or arrow keys to turn${enc.sw != null ? ', Space to push' : ''}" title="Scroll or use the arrow keys to turn${enc.sw != null ? '; Space or middle-click pushes the shaft' : ''}"><i></i></div>
+        <button type="button" class="ghost mini encr" title="One detent clockwise (Shift: 5)" aria-label="Turn clockwise">&#x21BB;</button>
+        ${enc.sw != null ? '<button type="button" class="ghost mini press encsw" title="Push the shaft (switch SW to GND); hold to keep it pressed">push</button>' : ''}
+        <b class="encpos" title="Detents turned so far (clockwise positive)">0</b>
+      </div>
+      <div class="act">
+        <label title="How fast one detent goes by">speed <select class="encspd">${Object.keys(ENC_SPEEDS).map((k) => `<option${k === S.encSpeed ? ' selected' : ''}>${k}</option>`).join('')}</select></label>
+        <label title="Contact bounce: a few short glitches on every CLK/DT edge (and on the push switch)"><input type="checkbox" class="encb">bounce</label>
+      </div></div>`;
+}
+
+function wireEncoder(el, enc) {
+  const box = el.querySelector('.enc');
+  if (!box) return;
+  const bounce = () => box.querySelector('.encb').checked;
+  const knob = box.querySelector('.knob');
+  box.querySelector('.encl').addEventListener('click', (e) => turnEncoder(e.shiftKey ? -5 : -1, bounce()));
+  box.querySelector('.encr').addEventListener('click', (e) => turnEncoder(e.shiftKey ? 5 : 1, bounce()));
+  box.querySelector('.encspd').addEventListener('change', (e) => { S.encSpeed = e.target.value; });
+  let wheelAcc = 0;
+  knob.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    wheelAcc += e.deltaMode === 0 ? e.deltaY / 100 : e.deltaY;   // pixels (trackpads) or lines/notches
+    const n = Math.trunc(wheelAcc);
+    if (n) { wheelAcc -= n; turnEncoder(-n, bounce()); }          // wheel up = clockwise
+  }, { passive: false });
+  const sw = box.querySelector('.encsw');
+  let down = false;
+  const push = (d) => {
+    if (d === down || !sw) return;
+    down = d; sw.classList.toggle('down', d); knob.classList.toggle('down', d);
+    if (S.inCh) sendInput(S.inCh, CMD.PRESS, enc.sw, d ? 1 : 0, { bounce: bounce(), active: 'low' });
+  };
+  knob.addEventListener('keydown', (e) => {
+    const k = e.key, step = e.shiftKey ? 5 : 1;
+    if (k === 'ArrowRight' || k === 'ArrowUp') { e.preventDefault(); turnEncoder(step, bounce()); }
+    else if (k === 'ArrowLeft' || k === 'ArrowDown') { e.preventDefault(); turnEncoder(-step, bounce()); }
+    else if ((k === ' ' || k === 'Enter') && !e.repeat) { e.preventDefault(); push(true); }
+  });
+  knob.addEventListener('keyup', (e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); push(false); } });
+  knob.addEventListener('blur', () => push(false));
+  knob.addEventListener('pointerdown', (e) => { if (e.button === 1) { e.preventDefault(); knob.setPointerCapture(e.pointerId); push(true); } });
+  knob.addEventListener('pointerup', (e) => { if (e.button === 1) push(false); });
+  if (sw) {
+    sw.addEventListener('pointerdown', (e) => { sw.setPointerCapture(e.pointerId); push(true); });
+    sw.addEventListener('pointerup', () => push(false));
+    sw.addEventListener('pointercancel', () => push(false));
+    sw.addEventListener('keydown', (e) => { if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) { e.preventDefault(); push(true); } });
+    sw.addEventListener('keyup', (e) => { if (e.key === ' ' || e.key === 'Enter') { e.preventDefault(); push(false); } });
+    sw.addEventListener('blur', () => push(false));
+  }
+}
+
+function buildInputs(dig, ana, enc = null) {
   const el = $('inputs');
-  if (!dig.length && !ana.length) {
+  if (!dig.length && !ana.length && !enc) {
     el.innerHTML = '<div class="empty">No inputs yet. Pins appear here when the sketch sets them to INPUT / INPUT_PULLUP, attaches an interrupt or calls analogRead(). Add any other GPIO below.</div>';
     return;
   }
-  el.innerHTML = dig.map((p) => `<div class="inrow" data-pin="${p}" data-kind="d">
+  el.innerHTML = (enc ? encoderHtml(enc) : '') + dig.map((p) => `<div class="inrow" data-pin="${p}" data-kind="d">
       <span class="pn">GPIO${p}<i class="lv"></i></span><span class="md"></span>
       <div class="act"><button type="button" class="ghost mini press" title="Hold to press (Space/Enter work too)">press</button>
         <label title="Keep the button pressed (a switch)"><input type="checkbox" class="latch"${S.held.has(p) ? ' checked' : ''}>hold</label>
@@ -289,6 +358,7 @@ function buildInputs(dig, ana) {
       <span class="pn">GPIO${p}</span><span class="md">${ADC_PINS.has(p) ? (p >= 32 ? 'ADC1' : 'ADC2') : 'no ADC on this pin'}</span>
       <div class="act"><input type="range" min="0" max="3300" step="10" value="${S.analogSet.get(p) ?? 0}" aria-label="Voltage on GPIO${p}">
         <b class="mv">${S.analogSet.get(p) ?? 0} mV</b></div></div>`).join('');
+  if (enc) wireEncoder(el, enc);
   el.querySelectorAll('.inrow[data-kind="d"]').forEach((row) => {
     const pin = +row.dataset.pin, btn = row.querySelector('.press'), latch = row.querySelector('.latch'), bounce = row.querySelector('.bounce');
     let down = false;
@@ -320,10 +390,18 @@ function buildInputs(dig, ana) {
 function renderInputs(snap) {
   const inp = snap.inputs || {};
   Object.assign(S.lastModes, inp.pins || {});
-  const { dig, ana } = inputLists(inp);
-  const key = dig.join(',') + '|' + ana.join(',');
-  if (key !== inKey) { inKey = key; buildInputs(dig, ana); }
+  const { dig, ana, enc } = inputLists(inp);
+  const key = dig.join(',') + '|' + ana.join(',') + '|' + (enc ? [enc.clk, enc.dt, enc.sw].join(',') : '');
+  if (key !== inKey) { inKey = key; buildInputs(dig, ana, enc); }
   const lv = snap.levels || {};
+  const encBox = $('inputs').querySelector('.enc');
+  if (encBox) {
+    const pos = inp.encoder ? inp.encoder.pos : 0;
+    encBox.querySelector('.encpos').textContent = (pos > 0 ? '+' : '') + pos;
+    encBox.querySelector('.knob').style.setProperty('--a', `${pos * 18}deg`);   // KY-040: 20 detents per turn
+    encBox.querySelector('.knob').classList.toggle('turning', !!(inp.encoder && inp.encoder.turning));
+    encBox.querySelectorAll('.lv').forEach((i) => { const v = lv[i.dataset.p]; i.className = 'lv ' + (v === 1 ? 'hi' : v === 0 ? 'lo' : ''); });
+  }
   $('inputs').querySelectorAll('.inrow[data-kind="d"]').forEach((row) => {
     const p = row.dataset.pin;
     const parts = [inp.pins && inp.pins[p] ? inp.pins[p] : (S.lastModes[p] ? S.lastModes[p] : 'not an input yet')];
@@ -339,8 +417,9 @@ $('inAddForm').addEventListener('submit', (e) => {
   if (!($('inPin').value !== '' && pin >= 0 && pin <= 39)) return;
   S.manual.set(pin, $('inKind').value);
   $('inPin').value = '';
-  inKey = ''; if (S.snap) renderInputs(S.snap); else buildInputs(...Object.values(inputLists({})));
+  refreshInputs();
 });
+function refreshInputs() { inKey = ''; if (S.snap) renderInputs(S.snap); else { const l = inputLists({}); buildInputs(l.dig, l.ana, l.enc); } }
 buildInputs([], []);
 $('clearSerial').addEventListener('click', () => { serialEl.innerHTML = ''; S.serialLines = []; });
 
@@ -515,7 +594,7 @@ $('pinsApply').addEventListener('click', async () => {
     const r = await fetch('/api/pins', { method: 'PUT', body: $('pinsText').value });
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || r.statusText);
-    S.pins = j.pins; msg.textContent = S.cfg.pinsEditable ? 'saved to pins.json' : 'applied (in memory)';
+    S.pins = j.pins; refreshInputs(); msg.textContent = S.cfg.pinsEditable ? 'saved to pins.json' : 'applied (in memory)';
     startRun();
   } catch (e) { msg.textContent = String(e.message || e); }
 });
@@ -652,6 +731,7 @@ function connectFileEvents() {
 (async function boot() {
   const cfg = await (await fetch('/api/config')).json();
   S.cfg = cfg; S.name = cfg.sketchName; S.original = cfg.source; S.pins = cfg.pins;
+  refreshInputs();
   S.diskText = S.baseText = cfg.source;
   $('sketchName').textContent = cfg.sketchName;
   editor.value = cfg.source;

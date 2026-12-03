@@ -3,6 +3,7 @@
 #include "Arduino.h"
 #include "SPI.h"
 #include "Wire.h"
+#include "FunctionalInterrupt.h"
 
 HardwareSerial Serial(0);
 HardwareSerial Serial1(1);
@@ -46,11 +47,31 @@ void analogSetAttenuation(adc_attenuation_t a) { att_of(0); if (a < ADC_ATTENDB_
 void analogSetPinAttenuation(uint8_t pin, adc_attenuation_t a) { att_of(0); if (pin < 40 && a < ADC_ATTENDB_MAX) s_adc_att[pin] = a; }
 
 // ---- interrupts: the handler is passed to the simulator as its index in the WASM function table
-void attachInterrupt(uint8_t pin, voidFuncPtr handler, int mode) { hc_attach_interrupt(pin, (uint32_t)(uintptr_t)handler, 0, 0, mode); }
+// A std::function handler (FunctionalInterrupt.h) is kept on the heap and freed when the pin's handler is replaced
+// or detached, as in the ESP32 core.
+static InterruptArgStructure *s_functional[64];
+static void drop_functional(uint8_t pin) {
+  if (pin < 64 && s_functional[pin]) { delete s_functional[pin]; s_functional[pin] = nullptr; }
+}
+static void interruptFunctional(void *arg) {
+  InterruptArgStructure *a = (InterruptArgStructure *)arg;
+  if (a && a->interruptFunction) a->interruptFunction();
+}
+void attachInterrupt(uint8_t pin, voidFuncPtr handler, int mode) {
+  drop_functional(pin);
+  hc_attach_interrupt(pin, (uint32_t)(uintptr_t)handler, 0, 0, mode);
+}
 void attachInterruptArg(uint8_t pin, voidFuncPtrArg handler, void *arg, int mode) {
+  drop_functional(pin);
   hc_attach_interrupt(pin, (uint32_t)(uintptr_t)handler, (uint32_t)(uintptr_t)arg, 1, mode);
 }
-void detachInterrupt(uint8_t pin) { hc_detach_interrupt(pin); }
+void(attachInterrupt)(uint8_t pin, std::function<void(void)> intRoutine, int mode) {
+  InterruptArgStructure *a = new InterruptArgStructure{std::move(intRoutine)};
+  attachInterruptArg(pin, interruptFunctional, a, mode);   // frees the previous one, if any
+  if (pin < 64) s_functional[pin] = a;
+  else delete a;
+}
+void detachInterrupt(uint8_t pin) { hc_detach_interrupt(pin); drop_functional(pin); }
 void analogWrite(uint8_t pin, int value) { hc_digital_write(pin, value > 127 ? 1 : 0); }
 void delay(uint32_t ms) { hc_delay_us(ms * 1000u); }
 void delayMicroseconds(uint32_t us) { hc_delay_us(us); }
@@ -188,14 +209,9 @@ void shiftOut(uint8_t dataPin, uint8_t clockPin, uint8_t bitOrder, uint8_t val) 
   }
 }
 
-// ---- minimal C++ runtime so we do not need libc++abi ----
-void *operator new(size_t n) { return malloc(n ? n : 1); }
-void *operator new[](size_t n) { return malloc(n ? n : 1); }
-void operator delete(void *p) noexcept { free(p); }
-void operator delete[](void *p) noexcept { free(p); }
-void operator delete(void *p, size_t) noexcept { free(p); }
-void operator delete[](void *p, size_t) noexcept { free(p); }
-extern "C" void __cxa_pure_virtual() { exit(70); }
+// ---- C++ runtime ----
+// operator new/delete, __cxa_pure_virtual, std::terminate ... come from the C++ standard library (tools/libcxx.js);
+// throwing is handled in cxxabi_sim.cpp.
 
 // ---- entry point: Arduino's loopTask ----
 void setup();

@@ -148,13 +148,24 @@ void analogSetWidth(uint8_t bits);
 void analogSetAttenuation(adc_attenuation_t attenuation);
 void analogSetPinAttenuation(uint8_t pin, adc_attenuation_t attenuation);
 
-// Arduino-style min/max/abs/constrain (templates for min/max so they never collide with <algorithm>-style usage)
+// min/max/abs/round come from the C++ standard library, exactly like arduino-esp32 3.x Arduino.h: both arguments of
+// min()/max() must have the same type (min(x, 5) with a uint8_t x does not compile on the ESP32 either; write
+// min(x, (uint8_t)5) or _min(x, 5)). The macros below are the core's own.
 #ifdef __cplusplus
-template <typename A, typename B>
-static inline auto min(A a, B b) -> decltype(a < b ? a : b) { return (a < b) ? a : b; }
-template <typename A, typename B>
-static inline auto max(A a, B b) -> decltype(a < b ? b : a) { return (a < b) ? b : a; }
+#include <algorithm>
+#include <cmath>
+#include <functional>    // the real Arduino.h pulls this in through HardwareSerial.h: std::function works without include
+using std::abs;
+using std::isinf;
+using std::isnan;
+using std::max;
+using std::min;
+using std::round;
 #endif
+#define _min(a, b) ((a) < (b) ? (a) : (b))
+#define _max(a, b) ((a) > (b) ? (a) : (b))
+#define _abs(x) ((x) > 0 ? (x) : -(x))
+#define _round(x) ((x) >= 0 ? (long)((x) + 0.5) : (long)((x) - 0.5))
 #define constrain(amt, low, high) ((amt) < (low) ? (low) : ((amt) > (high) ? (high) : (amt)))
 
 void pinMode(uint8_t pin, uint8_t mode);

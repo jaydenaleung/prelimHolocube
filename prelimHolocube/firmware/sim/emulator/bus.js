@@ -123,6 +123,7 @@ export class HolocubeBus {
     if (owner === 'gpio' && m === MODE.OUTPUT) return this.latch.get(pin);
     if (this.ext.has(pin)) return this.ext.get(pin);    // something outside drives the input
     if (owner !== 'gpio') return undefined;
+    if (pin >= 34 && pin <= 39) return undefined;       // input-only pins have no pull resistors: they float
     if (m === MODE.INPUT_PULLUP) return 1;
     if (m === MODE.INPUT_PULLDOWN) return 0;
     if (m === MODE.INPUT && (pin === this.pinMap.sda || pin === this.pinMap.scl)) return 1;   // I2C pull-ups
@@ -137,6 +138,8 @@ export class HolocubeBus {
     const out = mode === MODE.OUTPUT;
     if (out && !this.firstSeenOutputs.includes(pin)) this.firstSeenOutputs.push(pin);
     if (this.lint) this.lint.checkPinUse(pin, out ? 'out' : 'in', out);
+    if (this.lint && pin >= 34 && pin <= 39 && (mode === MODE.INPUT_PULLUP || mode === MODE.INPUT_PULLDOWN))
+      this.lint.add(this.ext.has(pin) ? 'info' : 'warn', 'PIN_NO_PULL', `pinMode(${pin}, ${mode === MODE.INPUT_PULLUP ? 'INPUT_PULLUP' : 'INPUT_PULLDOWN'}): GPIO34-39 have no internal pull resistors on the ESP32, so the pin floats unless the circuit pulls it (a KY-040 module has 10k pull-ups on CLK and DT). Use an external resistor, or a pin below 34.`, `PIN_NO_PULL_${pin}`);
     this._updateLine(pin);
   }
 
@@ -156,7 +159,9 @@ export class HolocubeBus {
     }
     if (this.lint) {
       if (this.owner.get(pin) === 'gpio')
-        this.lint.add('info', 'FLOATING_INPUT', `digitalRead(${pin}): GPIO${pin} is a plain INPUT with nothing connected in the simulator, so it floats (read as LOW here; random on real hardware). Use INPUT_PULLUP, or drive it from the Inputs panel.`, `FLOATING_${pin}`);
+        this.lint.add('info', 'FLOATING_INPUT', pin >= 34 && pin <= 39
+          ? `digitalRead(${pin}): nothing drives GPIO${pin} and input-only pins have no internal pull resistors, so it floats (read as LOW here; random on real hardware). Add an external pull resistor, or drive it from the Inputs panel.`
+          : `digitalRead(${pin}): GPIO${pin} is a plain INPUT with nothing connected in the simulator, so it floats (read as LOW here; random on real hardware). Use INPUT_PULLUP, or drive it from the Inputs panel.`, `FLOATING_${pin}`);
       else if (!this.owner.has(pin))
         this.lint.add('warn', 'READ_NOT_GPIO', `digitalRead(${pin}) on a pin never set with pinMode(): the ESP32 core warns "IO ${pin} is not set as GPIO" and the value is not reliable.`, `READ_NOT_GPIO_${pin}`);
     }

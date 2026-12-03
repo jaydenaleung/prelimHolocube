@@ -15,6 +15,13 @@ export class StopRun extends Error {
 export class FirmwareExit extends Error {
   constructor(code) { super(`firmware called exit(${code})`); this.name = 'FirmwareExit'; this.code = code; }
 }
+/** The firmware threw a C++ exception (catch blocks cannot run in the simulator, see shim/cxxabi_sim.cpp). */
+export class CxxException extends Error {
+  constructor(type, what) {
+    super(`C++ exception thrown: ${type}${what ? ` ("${what}")` : ''}`);
+    this.name = 'CxxException'; this.type = type; this.what = what;
+  }
+}
 export class WatchdogError extends Error {
   constructor(msg, kind = 'watchdog') { super(msg); this.name = 'WatchdogError'; this.kind = kind; }
 }
@@ -58,6 +65,7 @@ export class FirmwareHost {
     this.isr = new Map();              // pin -> {fn, arg, hasArg, mode}
     this.pendingIsr = [];
     this.intEnabled = true;
+    this.intOffAt = 0;                 // virtual time of the last noInterrupts()
     this.inIsr = false;
     this.isrCount = 0;
     this.table = null;
@@ -79,6 +87,10 @@ export class FirmwareHost {
     this.bus.onBurstEnd = (i) => { if (this.hooks.onBurstEnd) this.hooks.onBurstEnd(i, this.vt); };
     this.bus.onLineChange = (pin, prev, v) => this._edge(pin, prev, v);
     this.rngState = 0x1234567;
+    // KY-040 rotary encoder (pins.json "encoder"): the module's 10k pull-ups hold CLK and DT high at rest
+    const ep = this.cfg.pins && this.cfg.pins.encoder;
+    this.enc = ep ? { clk: ep.clk, dt: ep.dt, sw: ep.sw ?? null, pos: 0, freeAt: 0 } : null;
+    if (this.enc) { this.bus.setExternal(this.enc.clk, 1); this.bus.setExternal(this.enc.dt, 1); }
   }
 
   // ------------------------------------------------------------- virtual clock
@@ -108,8 +120,17 @@ export class FirmwareHost {
       drainInputs(this.inputCh, this.vt, live);
       for (const e of live) this._applyInput(e);
     }
-    if (this.schedule.events.length && this.schedule.events[0].t <= this.vt) {
-      for (const e of this.schedule.takeDue(this.vt)) this._applyInput(e);
+    // Scripted inputs, in order. After an edge that has an interrupt handler waiting, stop: the handler runs at the end
+    // of this host call (on the ESP32 it would run within microseconds), and the next input is applied after it. So a
+    // burst of edges (an encoder turn, contact bounce) that falls inside one long host call - an SPI frame, a stretch of
+    // computation - still reaches the handler one edge at a time instead of only as the final state. Inside a handler
+    // nothing new is applied, so it reads consistent levels.
+    if (!this.inIsr) {
+      // a short noInterrupts() section only delays the handler, so keep holding then too (past 1 ms, give up: the
+      // ESP32 would also latch just one interrupt per pin for a long critical section)
+      const canIsr = !!this.table && (this.intEnabled || this.vt - this.intOffAt < 1000);
+      while (this.schedule.events.length && this.schedule.events[0].t <= this.vt && !(canIsr && this.pendingIsr.length))
+        this._applyInput(this.schedule.events.shift());
     }
     while (this.rxQueue.length && this.rxQueue[0].t <= this.vt) {
       const { b } = this.rxQueue.shift();
@@ -146,6 +167,8 @@ export class FirmwareHost {
         break;
       }
       case 'analog': this.analogMv.set(e.pin, Math.max(0, e.mv)); break;
+      case 'encoder': this._turnEncoder(e); break;
+      case 'encpos': if (this.enc) this.enc.pos += e.d; break;
       case 'serial': {
         const byteUs = 10e6 / this.baud;              // start + 8 data + stop bits
         let t = Math.max(this.vt, this.rxQueue.length ? this.rxQueue[this.rxQueue.length - 1].t : 0);
@@ -154,6 +177,38 @@ export class FirmwareHost {
       }
       default:
     }
+  }
+
+  /**
+   * Turn the encoder by e.steps detents (> 0 clockwise). A KY-040 runs one full quadrature cycle per detent and rests
+   * with both lines high. Clockwise, CLK leads: CLK falls, DT falls, CLK rises, DT rises, a quarter detent apart
+   * (anticlockwise DT leads). So on a falling CLK edge DT still reads HIGH when turning clockwise and LOW when turning
+   * anticlockwise. Turns queue behind each other; bounce adds contact chatter to every edge.
+   */
+  _turnEncoder(e) {
+    const enc = this.enc;
+    if (!enc) {
+      this.lint.add('warn', 'NO_ENCODER', 'The rotary encoder was turned, but pins.json has no "encoder" entry, so it is not connected to any pin. Add "encoder": {"clk": 35, "dt": 34, "sw": 22}.', 'NO_ENCODER');
+      return;
+    }
+    const n = Math.abs(e.steps | 0);
+    if (!n) return;
+    const per = Math.max(e.bounce ? 2000 : 400, e.periodUs || 40000);
+    const lead = e.steps > 0 ? enc.clk : enc.dt, lag = e.steps > 0 ? enc.dt : enc.clk;
+    const t0 = Math.max(this.vt, enc.freeAt);
+    const edge = (pin, level, t) => {
+      this.schedule.push({ t, kind: 'level', pin, level });
+      if (e.bounce) [40, 110, 170, 260].forEach((dt, i) => this.schedule.push({ t: t + dt, kind: 'level', pin, level: i % 2 === 0 ? 1 - level : level }));
+    };
+    for (let i = 0; i < n; i++) {
+      const b = t0 + i * per;
+      edge(lead, 0, b);
+      edge(lag, 0, b + per / 4);
+      edge(lead, 1, b + per / 2);
+      edge(lag, 1, b + (3 * per) / 4);
+      this.schedule.push({ t: b + (3 * per) / 4, kind: 'encpos', d: e.steps > 0 ? 1 : -1 });
+    }
+    enc.freeAt = t0 + n * per;
   }
 
   // ------------------------------------------------------------- interrupts
@@ -190,6 +245,7 @@ export class FirmwareHost {
     let step = deadline - this.vt;
     const ne = this._nextInputTime() - this.vt;
     if (ne > 0 && ne < step) step = ne;
+    else if (ne <= 0) step = 0;                         // inputs held back for an interrupt handler: apply the next one now
     if (this.inputCh || this.pace.on) step = Math.min(step, 1000);   // live inputs: look at the page every 1 ms
     this.advance(Math.max(step, 0.5), true);
     this._runIsrs();
@@ -210,6 +266,7 @@ export class FirmwareHost {
       ext: Object.fromEntries(this.bus.ext),
       rx: this.rxBuf.length,
       isrCount: this.isrCount,
+      encoder: this.enc ? { clk: this.enc.clk, dt: this.enc.dt, sw: this.enc.sw, pos: this.enc.pos, turning: this.enc.freeAt > this.vt } : null,
     };
     return s;
   }
@@ -331,7 +388,7 @@ export class FirmwareHost {
         self.advance(5);
       }),
       hc_detach_interrupt: wrap((pin) => { self.isr.delete(pin); self.advance(2); }),
-      hc_set_interrupts: wrap((on) => { self.intEnabled = !!on; self.advance(0.05); }),
+      hc_set_interrupts: wrap((on) => { if (self.intEnabled && !on) self.intOffAt = self.vt; self.intEnabled = !!on; self.advance(0.05); }),
       hc_pulse_in: wrap((pin, state, timeoutUs) => {
         // Arduino semantics: wait for a previous pulse to end, wait for the pulse to start, time it - all within timeout
         state = state ? 1 : 0;
@@ -415,6 +472,7 @@ export class FirmwareHost {
           self.advance(n * perByte);
         }
       }),
+      hc_cxx_throw: (typePtr, whatPtr) => { throw new CxxException(self._cstr(typePtr), self._cstr(whatPtr)); },
       hc_serial_write: wrap((ptr, len) => {
         if (self.inIsr) self.lint.add('warn', 'SERIAL_IN_ISR', 'Serial output inside an interrupt handler: it takes locks and can block on the ESP32. Set a flag and print from loop().');
         self._serialWrite(ptr, len >>> 0);
@@ -428,6 +486,14 @@ export class FirmwareHost {
       if (imp.module === 'wasi_snapshot_preview1') wasi[imp.name] = wasiFns[imp.name] || (() => 52 /* ENOSYS */);
     }
     return { env, wasi_snapshot_preview1: wasi };
+  }
+
+  /** NUL-terminated string from firmware memory. */
+  _cstr(ptr, max = 1024) {
+    if (!ptr) return '';
+    const u = new Uint8Array(this.memory.buffer, ptr >>> 0, Math.min(max, this.memory.buffer.byteLength - (ptr >>> 0)));
+    const end = u.indexOf(0);
+    return new TextDecoder().decode(u.subarray(0, end < 0 ? u.length : end));
   }
 
   _pollStep() {
@@ -504,6 +570,9 @@ export class FirmwareHost {
     if (e instanceof StopRun) return { kind: 'stopped', message: e.reason };
     if (e instanceof FirmwareExit) return { kind: 'exit', message: `Firmware exited with code ${e.code}` };
     if (e instanceof WatchdogError) return { kind: e.kind, message: e.message };
+    if (e instanceof CxxException) {
+      return { kind: 'crash', message: `${e.message}. The simulator cannot run catch blocks (WebAssembly exceptions are not available in its compiler), so a throw always ends the run. On the ESP32 a matching catch would handle it; an uncaught exception aborts and reboots.` };
+    }
     if (e instanceof WebAssembly.RuntimeError) {
       const m = /unreachable/.test(e.message) ? 'abort()/trap: unreachable executed (assert failed, or a C++ guard tripped)' : e.message;
       return { kind: 'crash', message: `Firmware crashed (WebAssembly trap): ${m}. On a real ESP32 this is a Guru Meditation / panic reset.` };

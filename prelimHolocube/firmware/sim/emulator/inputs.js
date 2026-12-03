@@ -10,8 +10,10 @@
 //   { t, kind: 'press',  pin, down, bounce, active }   a push button; active = 'low' | 'high' | undefined (from pin mode)
 //   { t, kind: 'analog', pin, mv }               voltage on an ADC pin
 //   { t, kind: 'serial', bytes }                 bytes arriving on Serial (UART0), paced at the baud rate
+//   { t, kind: 'encoder', steps, periodUs, bounce }   turn the rotary encoder (pins.json "encoder") by `steps` detents,
+//                                                one detent per periodUs; steps > 0 = clockwise
 
-export const CMD = { LEVEL: 1, PRESS: 2, ANALOG: 3, SERIAL: 4 };
+export const CMD = { LEVEL: 1, PRESS: 2, ANALOG: 3, SERIAL: 4, ENCODER: 5 };   // ENCODER: pin = steps, value = us per detent
 export const CMD_CAP = 4096;
 const FLAG_BOUNCE = 1, FLAG_ACTIVE_LOW = 2, FLAG_ACTIVE_HIGH = 4;
 
@@ -53,6 +55,7 @@ export function drainInputs(ch, t, out) {
     if (type === CMD.LEVEL) out.push({ t, kind: 'level', pin, level: value < 0 ? null : value ? 1 : 0 });
     else if (type === CMD.PRESS) out.push({ t, kind: 'press', pin, down: value !== 0, bounce: !!(flags & FLAG_BOUNCE), active });
     else if (type === CMD.ANALOG) out.push({ t, kind: 'analog', pin, mv: value });
+    else if (type === CMD.ENCODER) out.push({ t, kind: 'encoder', steps: pin, periodUs: value, bounce: !!(flags & FLAG_BOUNCE) });
   }
   if (serial) out.push({ t, kind: 'serial', bytes: serial });
   Atomics.store(ch, 1, r);
@@ -93,6 +96,7 @@ export function toEvents(list) {
     } else if (e.level !== undefined) out.push({ t: us(e.t), kind: 'level', pin: e.level, level: e.value === null || e.value === 'z' ? null : e.value ? 1 : 0 });
     else if (e.analog !== undefined) out.push({ t: us(e.t), kind: 'analog', pin: e.analog, mv: Number(e.mv) });
     else if (e.serial !== undefined) out.push({ t: us(e.t), kind: 'serial', bytes: [...new TextEncoder().encode(String(e.serial))] });
+    else if (e.encoder !== undefined) out.push({ t: us(e.t), kind: 'encoder', steps: Math.trunc(Number(e.encoder)), periodUs: us(e.per ?? ENCODER_DEFAULT_PER), bounce: !!e.bounce });
     else throw new Error(`unknown input ${JSON.stringify(e)}`);
   }
   return out;
@@ -101,6 +105,7 @@ export function toEvents(list) {
 /**
  * Command-line spec (headless --input):
  *   press:0@1.5[+0.2][!bounce]   level:4=1@2   level:4=z@3   analog:34=1650@0.5   serial:hello\n@3
+ *   encoder:3@1[+0.05][!bounce]   3 detents clockwise from 1 s, 50 ms per detent (encoder:-3 turns anticlockwise)
  */
 export function parseInputSpec(spec) {
   const at = spec.lastIndexOf('@');
@@ -116,8 +121,16 @@ export function parseInputSpec(spec) {
   if (kind === 'level') { const [p, v] = rest.split('='); return { t, level: Number(p), value: v === 'z' ? null : Number(v) }; }
   if (kind === 'analog') { const [p, v] = rest.split('='); return { t, analog: Number(p), mv: Number(v) }; }
   if (kind === 'serial') return { t, serial: rest.replace(/\\n/g, '\n').replace(/\\r/g, '\r').replace(/\\t/g, '\t') };
-  throw new Error(`input "${spec}": unknown kind "${kind}" (press, level, analog, serial)`);
+  if (kind === 'encoder') {
+    const steps = Number(rest);
+    if (!Number.isInteger(steps)) throw new Error(`input "${spec}": encoder needs a whole number of detents (e.g. encoder:3@1 or encoder:-2@1)`);
+    return { t, encoder: steps, per: durStr !== undefined ? Number(durStr) : ENCODER_DEFAULT_PER, bounce };
+  }
+  throw new Error(`input "${spec}": unknown kind "${kind}" (press, level, analog, serial, encoder)`);
 }
+
+// a brisk turn by hand: 40 ms per detent (25 detents/s)
+export const ENCODER_DEFAULT_PER = 0.04;
 
 // ESP32 pins that have an ADC channel (ADC1: 32-39, ADC2: 0, 2, 4, 12-15, 25-27)
 export const ADC_PINS = new Set([0, 2, 4, 12, 13, 14, 15, 25, 26, 27, 32, 33, 34, 35, 36, 37, 38, 39]);
