@@ -13,13 +13,14 @@
  *
  * Methods
  *   bool  compile()                         tokens -> postfix; returns false if malformed
- *   float input(float x, float y, float z)  evaluate; NAN if malformed or evaluation fails
- *   float input(V r)                        same, for any type with .x .y .z (e.g. Vec3)
+ *   float input(float x, float y, float z) const  evaluate; NAN if malformed or evaluation fails
+ *   float input(V r) const                  same, for any type with .x .y .z (e.g. Vec3)
  *
  * Static helpers
  *   static bool isDigit(Symbol s)           ZERO..NINE
  *   static bool isFunc(Symbol s)            SIN, COS, TAN, LN, LOG_10
  *   static int  prec(const Item& it)        operator precedence (internal)
+ *   static float ipow(float a, float b)     a^b; fast path for small whole-number exponents
  *
  * Internal (public only because this is a struct; don't call directly)
  *   bool compileImpl()
@@ -200,7 +201,7 @@ struct Equation {
   // Stage 3: evaluate postfix. Fast; call per point.
   // Returns NAN if the equation is malformed (compile failed / never compiled)
   // or if evaluation fails. Test the result with isnan().
-  float input(float x, float y, float z) {
+  float input(float x, float y, float z) const {
     if (!valid) return NAN;
     const int CAP = 32;
     float st[CAP];
@@ -235,7 +236,7 @@ struct Equation {
             case MINUS: r = a - b; break;
             case MULT:  r = a * b; break;
             case DIV:   r = a / b; break;
-            case PWROF: r = powf(a, b); break;
+            case PWROF: r = ipow(a, b); break;
             case EQUAL: r = a - b; break;  // "left = right" -> left - right
             default: return NAN;
           }
@@ -249,5 +250,17 @@ struct Equation {
   }
 
   template <typename V>
-  float input(V r) { return input(r.x, r.y, r.z); }  // works with your Vec3
+  float input(V r) const { return input(r.x, r.y, r.z); }  // works with your Vec3
+
+  // a^b: plain multiplication for small whole-number exponents (x^2, y^3, x^-1), which is
+  // much faster than powf; anything else (x^0.5, x^y) falls back to powf.
+  static float ipow(float a, float b) {
+    if (b == (int)b && b >= -8 && b <= 8) {
+      int n = (b < 0) ? -(int)b : (int)b;
+      float r = 1;
+      for (int i = 0; i < n; i++) r *= a;
+      return (b < 0) ? 1 / r : r;
+    }
+    return powf(a, b);
+  }
 };

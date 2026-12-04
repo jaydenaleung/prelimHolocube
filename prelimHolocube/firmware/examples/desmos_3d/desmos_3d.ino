@@ -32,17 +32,22 @@
 // Chip select pins
 const uint8_t CS_PINS[NUM_PANELS] = {13, 27, 26, 25, 33, 32, 16};
 
-// Hardware Vars
-const float PX_LENGTH = 128;
-const float MM_LENGTH = 20.14;   // length of the active area
-const float LAYER_PITCH_MM = 2.5; // distance between neighbouring panels (centre to centre)
-const float RW_PX_PITCH = MM_LENGTH / PX_LENGTH; // real life pitch between pixels on the display
+// Global Vars
+const float PX_LENGTH = 128; // length of the active area in px
+const float MM_LENGTH = 20.14; // length of the active area in mm
 
-// System Vars
+const float LAYER_PITCH_MM = 2.5; // distance between neighbouring panels (centre to centre)
+
+const int TICK_PITCH = 20; // pixels between tick marks
+const float RW_PX_PITCH = MM_LENGTH / PX_LENGTH; // real life pitch between pixels on the display
+const float RW_TICK_PITCH = (float)TICK_PITCH * RW_PX_PITCH; // real life pitch between ticks
+
 float window_x, window_y, window_z, window_hx, window_hy, window_hz; // XYZ window size (hl is 1/2 length)
+
 const int AXIS_L = 100; // length of xy axes in pixels (hl is 1/2 length)
 const int AXIS_HL = AXIS_L / 2;
 const int AXIS_ZL = 7; // fixed; length of z axis in pixels (hl is 1/2 length)
+
 
 // ---------------- U8G2 Objects ----------------
 
@@ -56,6 +61,109 @@ Panel panels[NUM_PANELS] = {
   Panel(U8G2_R0, CS_PINS[4], PIN_DC, U8X8_PIN_NONE),
   Panel(U8G2_R0, CS_PINS[5], PIN_DC, U8X8_PIN_NONE),
   Panel(U8G2_R0, CS_PINS[6], PIN_DC, U8X8_PIN_NONE),
+};
+
+
+// ---------------- Classes and Structs ----------------
+
+// 3D graph struct including set of active points
+struct Graph {
+  // Note: Vec3 (3D vector struct + arithmetic) is in Vec3.h
+  // Note: valid math symbols: x, y, z, 0-9, +, -, *, /, ^, (, ), =, ., e, pi, sin, cos, tan, log_10, ln; extension: trig cofunctions, all inverse trig
+  // Note: points[i][j][k] is now bit-packed into active_bits[] to save RAM and dynamically computed from the pitch
+  static const int N_POINTS = AXIS_L * AXIS_L * AXIS_ZL; // number of possible points
+  uint8_t active_bits[(N_POINTS + 7) / 8]; // 1 bit per point; 'on' points are on the graph of the equation (~8.75 KB)
+  float pitch_x, pitch_y, pitch_z; // axis units per pixel (set in constructor)
+  float tolerance; // max distance (in voxels) from a display point to the surface for the point to be lit
+
+  // Constructor: automatically decides which voxels are lit / are on the graph; must be called after axes() to use window variables
+  Graph(const Equation &eq) {
+    pitch_x = window_x / AXIS_L; // x-axis units per pixel
+    pitch_y = window_y / AXIS_L; // y-axis units per pixel
+    pitch_z = window_z / (AXIS_ZL / 2); // z-axis units per panel; matches axes() labels: panel k sits at (k - 3) * window_z / 3
+    tolerance = 0.5f; // half a voxel: a point is lit if the surface passes within half a voxel of it
+
+    // Decide which points are on the graph
+    for (int i = 0; i < AXIS_L; i++) { // X val
+      yield(); // let other tasks / the watchdog run; this loop does ~70,000 Newton solves
+      for (int j = 0; j < AXIS_L; j++) { // Y val
+        for (int k = 0; k < AXIS_ZL; k++) { // Z val
+          set_active(i, j, k, dist_to_surface(eq, point(i, j, k)) <= tolerance);
+        }
+      }
+    }
+  }
+
+  // Push the points on the graph to the buffer (for entire stack)
+  void plot(Panel &p, int i) {
+    for (int x = 0; x < AXIS_L; x++) {
+      for (int y = 0; y < AXIS_L; y++) {
+        if (is_active(x, y, i)) {
+          p.drawPixel(64 - AXIS_HL + x, 64 - AXIS_HL + y); // adjust for axes not filling the complete screen
+        }
+      }
+    }
+  }
+
+  // Coordinates of display point (i, j, k), starting from top-left-back corner; computed instead of stored to save RAM
+  Vec3 point(int i, int j, int k) const {
+    return {pitch_x * i - window_hx, pitch_y * j - window_hy, pitch_z * (k - AXIS_ZL / 2)}; // linear function; middle panel (k = 3) is z = 0
+  }
+
+  // Bit-packed access to the on/off value of point (i, j, k)
+  static int bit_index(int i, int j, int k) { return (i * AXIS_L + j) * AXIS_ZL + k; }
+
+  bool is_active(int i, int j, int k) const {
+    int b = bit_index(i, j, k);
+    return active_bits[b >> 3] & (1 << (b & 7));
+  }
+
+  void set_active(int i, int j, int k, bool on) {
+    int b = bit_index(i, j, k);
+    if (on) active_bits[b >> 3] |=  (1 << (b & 7));
+    else    active_bits[b >> 3] &= ~(1 << (b & 7));
+  }
+
+  // Approximate distance from point x to the surface f(x, y, z) = 0, measured in voxels
+  // (each axis is divided by its pitch, so 1.0 = one display point along any axis).
+  // Uses Newton's method along the gradient to find a nearby point q on the surface, then returns |q - x|.
+  // Returns INFINITY if Newton's method doesn't converge, or wanders more than give_up voxels away
+  // (the surface isn't near x, so x can't be lit; stopping early skips most of the work for most voxels).
+  float dist_to_surface(const Equation &f, Vec3 x) const {
+    const float tol = 1e-3f; // tolerance for distance to root
+    const float h = 1e-3f; // step for forward-difference derivatives (larger than 1e-6 to avoid float rounding noise)
+    const float eps = 1e-12f; // very small value to avoid div by 0
+    const int max_iter = 50; // give up if Newton's method doesn't converge
+    const float give_up = tolerance + 3.5f; // 4 voxels; anything farther can't be lit, so stop early (2 lost ~1% of voxels on steep surfaces like z = 2sin(3xy))
+
+    Vec3 q = x;
+    float fq = f.input(q); // f(q), computed once per step and reused
+
+    for (int it = 0; it < max_iter && fabsf(fq) > tol; it++) {
+      Vec3 grad = { // forward differences: 3 extra evaluations instead of 6
+        (f.input(q.x + h, q.y, q.z) - fq) / h,
+        (f.input(q.x, q.y + h, q.z) - fq) / h,
+        (f.input(q.x, q.y, q.z + h) - fq) / h,
+      };
+      q -= (fq / (sq_norm(grad) + eps)) * grad;
+      if (voxel_dist(q, x) > give_up) return INFINITY; // surface isn't near this voxel
+      fq = f.input(q);
+    }
+
+    if (!(fabsf(fq) <= tol)) return INFINITY; // didn't converge (also catches NaN)
+    return voxel_dist(q, x);
+  }
+
+  // Distance between two points in voxels (each axis divided by its pitch)
+  float voxel_dist(Vec3 q, Vec3 x) const {
+    Vec3 d = {(q.x - x.x) / pitch_x, (q.y - x.y) / pitch_y, (q.z - x.z) / pitch_z};
+    return sqrtf(sq_norm(d));
+  }
+
+  // Helper function: 3D squared norm
+  static float sq_norm(Vec3 p) {
+    return p.x*p.x + p.y*p.y + p.z*p.z;
+  }
 };
 
 
@@ -106,13 +214,19 @@ void loop() {
 // Functions guide: https://github.com/olikraus/u8g2/wiki/u8g2reference#drawframe
 
 void setup_draw() {
+  std::vector<Symbol> tokens = {Z, EQUAL, X, PWROF, TWO, PLUS, Y, PWROF, TWO};
+  const Equation eq(tokens);
+
+  set_window(); // must run before Graph is built: the constructor reads window_*
+  static Graph g(eq); // static: off the stack, built once
+
   for (uint8_t i = 0; i < NUM_PANELS; i++) {
     Panel &p = panels[i];
-
     p.clearBuffer();
 
-    axes(p, i);
-
+    axes(p, i); // draws axes
+    g.plot(p, i); // draws points to buffer
+    
     p.sendBuffer();
   }
 }
@@ -123,19 +237,20 @@ void loop_draw() {
 
 // ---------------- Main Methods ----------------
 
-void axes(Panel &p, uint8_t pn) {
-  int l = 3; // length of tick mark
-  int lo = l - 1; // how much to offset tick start/end from midpoint (64)
-
-  int pitch = 20; // between tick marks
-  int n = AXIS_HL / pitch; // number of ticks on each side
-  float rw_tick_pitch = (float)pitch * RW_PX_PITCH; // real life pitch between ticks
-
-  window_x = window_y = (float)AXIS_L / pitch;
-  window_z = 3 * LAYER_PITCH_MM / rw_tick_pitch; // slightly shorter than xy axes
+// Sets the XYZ window size (window_*) from the tick spacing; call before building a Graph.
+void set_window() {
+  window_x = window_y = (float)AXIS_L / TICK_PITCH;
+  window_z = 3 * LAYER_PITCH_MM / RW_TICK_PITCH; // slightly shorter than xy axes
   window_hx = window_x / 2;
   window_hy = window_y / 2;
   window_hz = window_z / 2;
+}
+
+void axes(Panel &p, uint8_t pn) {
+  int l = 3; // length of tick mark
+  int lo = l - 1; // how much to offset tick start/end from midpoint (64)
+  
+  int n = AXIS_HL / TICK_PITCH; // number of ticks on each side
 
   bool endcaps = true; // notches at the end of the axes
 
@@ -150,10 +265,10 @@ void axes(Panel &p, uint8_t pn) {
       if (i == 0) continue; // prevent overlapping
 
       // Draw tick mark
-      p.drawLine(64 + pitch * i, 64 - lo, 64 + pitch * i, 64 + lo); // pitches of 20px away from the y-axis, up to 3 in each direction
+      p.drawLine(64 + TICK_PITCH * i, 64 - lo, 64 + TICK_PITCH * i, 64 + lo); // pitches of 20px away from the y-axis, up to 3 in each direction
 
       // Draw number label, centered above the tick
-      draw_label(p, 64 + pitch * i, 64 - lo - 2, i, true);
+      draw_label(p, 64 + TICK_PITCH * i, 64 - lo - 2, i, true);
     }
 
     // y-axis
@@ -166,10 +281,10 @@ void axes(Panel &p, uint8_t pn) {
       if (i == 0) continue; // prevent overlapping
 
       // Draw tick mark
-      p.drawLine(64 - lo, 64 + pitch * i, 64 + lo, 64 + pitch * i); // pitches of 20px away from the x-axis, up to 3 in each direction
+      p.drawLine(64 - lo, 64 + TICK_PITCH * i, 64 + lo, 64 + TICK_PITCH * i); // pitches of 20px away from the x-axis, up to 3 in each direction
 
       // Draw number label, right of the tick, vertically centered on it
-      draw_label(p, 64 + lo + 2, 64 + pitch * i + p.getAscent() / 2, -i, false);
+      draw_label(p, 64 + lo + 2, 64 + TICK_PITCH * i + p.getAscent() / 2, -i, false);
     }
 
     // // z-axis (just the 0 label, optional)
@@ -186,7 +301,7 @@ void axes(Panel &p, uint8_t pn) {
     p.drawLine(64, 64 - lo, 64, 64 + lo); // vertical tickmarks at every panel except the middle one
 
     // Draw number label in x/y tick units: panel distance from the middle / real length of one x/y tick
-    draw_label(p, 64 + lo + 2, 64 + p.getAscent() / 2 - 2 * lo, (pn - 3) * LAYER_PITCH_MM / rw_tick_pitch, false);
+    draw_label(p, 64 + lo + 2, 64 + p.getAscent() / 2 - 2 * lo, (pn - 3) * LAYER_PITCH_MM / RW_TICK_PITCH, false);
 
     // Z Axis Label
     if (pn == NUM_PANELS - 1) {
@@ -248,80 +363,3 @@ template <typename T, size_t N>
 size_t length(const T (&)[N]) {
   return N;
 }
-
-
-// ---------------- Classes and Structs ----------------
-
-// Vec3 (3D vector struct + arithmetic) is in Vec3.h
-
-// 3D graph struct including set of active points
-// Note: valid math symbols: x, y, z, 0-9, +, -, *, /, ^, (, ), =, ., e, pi, sin, cos, tan, log_10, ln; extension: trig cofunctions, all inverse trig
-struct Graph {
-  // Note: points[i][j][k] is now bit-packed into active_bits[] to save RAM and dynamically computed from the pitch
-  static const int N_POINTS = AXIS_L * AXIS_L * AXIS_ZL; // number of possible points
-  uint8_t active_bits[(N_POINTS + 7) / 8]; // 1 bit per point; 'on' points are on the graph of the equation (~8.75 KB)
-  float pitch_x, pitch_y, pitch_z; // axis units per pixel (set in constructor)
-  float tolerance; // how much the exact display point can be off by the exact equation point
-
-  Graph(Equation eq) { // must be called after axes() to use window variables
-    pitch_x = window_x / AXIS_L; // x-axis units per pixel
-    pitch_y = window_y / AXIS_L; // y-axis units per pixel
-    pitch_z = window_z / AXIS_ZL; // z-axis units per pixel (7 screens in z direction)
-
-    // Decide which points are on the graph
-    for (int i = 0; i < AXIS_L; i++) { // X val
-      for (int j = 0; j < AXIS_L; j++) { // Y val
-        for (int k = 0; k < AXIS_ZL; k++) { // Z val
-          Vec3 x = point(i, j, k);
-          Vec3 q = dist_to_surface(eq, x);
-          set_active(i, j, k, fabs(q.x - x.x) <= RW_PX_PITCH && fabs(q.y - x.y) <= RW_PX_PITCH && fabs(q.z - x.z) <= LAYER_PITCH_MM);
-        }
-      }
-    }
-  }
-
-  // Coordinates of display point (i, j, k), starting from top-left-back corner; computed instead of stored to save RAM
-  Vec3 point(int i, int j, int k) const {
-    return {pitch_x * i - window_hx, pitch_y * j - window_hy, pitch_z * k - window_hz}; // linear function
-  }
-
-  // Bit-packed access to the on/off value of point (i, j, k)
-  static int bit_index(int i, int j, int k) { return (i * AXIS_L + j) * AXIS_ZL + k; }
-
-  bool is_active(int i, int j, int k) const {
-    int b = bit_index(i, j, k);
-    return active_bits[b >> 3] & (1 << (b & 7));
-  }
-
-  void set_active(int i, int j, int k, bool on) {
-    int b = bit_index(i, j, k);
-    if (on) active_bits[b >> 3] |=  (1 << (b & 7));
-    else    active_bits[b >> 3] &= ~(1 << (b & 7));
-  }
-
-  // Use Newton's method to determine roots of implicit function of the equation, related to the distance from the point q to the surface of the equation
-  Vec3 dist_to_surface(Equation f, Vec3 x) {
-    const float tol = 1e-3; // tolerance for distance to root
-    const float h = 1e-3; // step for central-difference derivatives (larger than 1e-6 to avoid float rounding noise)
-    const float eps = 1e-12; // very small value to avoid div by 0
-    const int max_iter = 50; // give up if Newton's method doesn't converge
-
-    Vec3 q = x;
-
-    for (int it = 0; it < max_iter && fabs(f.input(q)) > tol; it++) {
-      Vec3 grad = {
-        (f.input(q.x + h, q.y, q.z) - f.input(q.x - h, q.y, q.z)) / (2*h),
-        (f.input(q.x, q.y + h, q.z) - f.input(q.x, q.y - h, q.z)) / (2*h),
-        (f.input(q.x, q.y, q.z + h) - f.input(q.x, q.y, q.z - h)) / (2*h),
-      };
-      q -= (f.input(q) / (sq_norm(grad) + eps)) * grad;
-    }
-
-    return q;
-  }
-
-  // Helper function: 3D squared norm
-  float sq_norm(Vec3 p) {
-    return p.x*p.x + p.y*p.y + p.z*p.z;
-  }
-};
